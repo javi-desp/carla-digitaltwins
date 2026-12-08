@@ -16,6 +16,12 @@ def acquire(project, refresh=False):
         for name, expected in pinned['files'].items():
             if checksum(project.path('sources/'+name)) != expected:
                 raise ValueError('Pinned source changed or missing: '+name)
+        if project.spec['build'].get('sea') and 'coast.json' not in pinned['files']:
+            # the sea was switched on after the first acquisition: pin the coastline now
+            from .sea import fetch_coast
+            write(project.path('sources/coast.json'), fetch_coast(project.spec['source']['bbox']))
+            pinned['files']['coast.json'] = checksum(project.path('sources/coast.json'))
+            write(snapshot, pinned)
         return
     from .ingest.osm import fetch_overpass, parse_osm
     from .frame import LocalFrame
@@ -31,6 +37,12 @@ def acquire(project, refresh=False):
         frame = LocalFrame.from_bbox(*bbox)
         profile, _ = select_profile(project.spec['profile'], parse_osm(raw), frame, bbox, cache)
         files = ['osm.json']
+        if project.spec['build'].get('sea'):
+            from .sea import fetch_coast
+            existing = project.path('sources/coast.json')
+            write(staging/'coast.json', read(existing) if existing.exists() and not refresh
+                  else fetch_coast(tuple(bbox)))
+            files.append('coast.json')
         settings = project.spec['build']
         for name, enabled, fetch, save in (
             ('dem.npz', settings.get('dem', False), fetch_dem, lambda x, p: x.to_npz(p)),

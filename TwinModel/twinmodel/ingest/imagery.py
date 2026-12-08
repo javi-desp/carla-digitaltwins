@@ -210,7 +210,7 @@ NAIP_WMS_LAYER = "USGSNAIPPlus:NaturalColor"
 NAIP_CRS = "EPSG:3857"
 NAIP_RES = 0.6           # request resolution in EPSG:3857 units (service native 0.3)
 NAIP_MAX_PX = 4000       # ImageServer maxImageWidth/Height
-DEFAULT_SOURCES: tuple[str, ...] = ("icgc", "ign_es", "osm_tiles")
+DEFAULT_SOURCES: tuple[str, ...] = ("icgc", "ign_pnoa_tiles", "ign_es", "osm_tiles")
 
 
 def _cache_path(cache_dir: Path, bbox_swne, resolution: float, layer: str,
@@ -240,7 +240,17 @@ def _getmap_tiff(session, layer: str, crs: str, bbox, width: int, height: int,
     params = dict(SERVICE="WMS", VERSION="1.3.0", REQUEST="GetMap", LAYERS=layer, STYLES="",
                   CRS=crs, BBOX=",".join(f"{v:.3f}" for v in bbox), WIDTH=width, HEIGHT=height,
                   FORMAT="image/tiff")
-    r = session.get(url or WMS_URL, params=params, timeout=REQUEST_TIMEOUT)
+    import time
+    # Public WMS servers answer 502/503/504 while they render an uncached area (the IGN PNOA
+    # gateway gives up after ~25 s, then serves the same tile from cache): retry patiently.
+    attempts = 10
+    for attempt in range(attempts):
+        r = session.get(url or WMS_URL, params=params, timeout=REQUEST_TIMEOUT)
+        if r.status_code < 500 or attempt == attempts - 1:
+            break
+        wait = min(10 * (attempt + 1), 30)
+        log.warning("WMS %s answered %d; retrying in %d s", url or WMS_URL, r.status_code, wait)
+        time.sleep(wait)
     r.raise_for_status()
     ctype = r.headers.get("content-type", "")
     if not ctype.startswith("image/tiff"):
@@ -333,7 +343,8 @@ def _fetch_icgc(frame: LocalFrame, bbox_swne, resolution: float, grid, layer: st
 def _fetch_ign_es(frame: LocalFrame, bbox_swne, resolution: float, grid, **_) -> Optional[OrthoImage]:
     import requests
     session = requests.Session()
-    dst = _mosaic_tiles(frame, grid, resolution, IGN_ES_CRS, max(IGN_ES_RES, resolution), TILE_PX,
+    # The PNOA WMS answers 502 to 2048 px requests (1458 px and below work): use smaller tiles.
+    dst = _mosaic_tiles(frame, grid, resolution, IGN_ES_CRS, max(IGN_ES_RES, resolution), 1024,
                         lambda bbox, w, h: _getmap_tiff(session, IGN_ES_LAYER, IGN_ES_CRS, bbox, w, h,
                                                         url=IGN_ES_WMS))
     if dst is None:
@@ -384,15 +395,37 @@ def _fetch_osm_tiles(frame: LocalFrame, bbox_swne, resolution: float, grid, cach
     return img
 
 
+IGN_PNOA_TILES = ("https://www.ign.es/wmts/pnoa-ma?request=GetTile&service=WMTS&VERSION=1.0.0"
+                  "&Layer=OI.OrthoimageCoverage&Style=default&Format=image/jpeg"
+                  "&TileMatrixSet=GoogleMapsCompatible&TileMatrix={z}&TileRow={y}&TileCol={x}")
+
+
+def _fetch_ign_pnoa_tiles(frame: LocalFrame, bbox_swne, resolution: float, grid,
+                          cache_dir: Path = Path("data"), use_cache: bool = True,
+                          **_) -> Optional[OrthoImage]:
+    """Spain's PNOA orthophoto from the IGN's pre-rendered WMTS (z19, ~0.3 m in Spain). Same
+    imagery as ``ign_es`` but served from tiles, so it does not hit the WMS render timeouts."""
+    from .osmtiles import fetch_osm_tiles
+    img = fetch_osm_tiles(frame, bbox_swne, resolution=resolution,
+                          cache_dir=Path(cache_dir) / "pnoa", tile_url=IGN_PNOA_TILES,
+                          use_cache=use_cache)
+    if img is None:
+        return None
+    img.detail = "IGN PNOA-MA WMTS GoogleMapsCompatible z19 (EPSG:3857 -> local)"
+    img.source = "ign_pnoa_tiles"
+    return img
+
+
 # name -> provider(frame, bbox_swne, resolution, grid, **opts) -> OrthoImage | None
 PROVIDERS = {
     "icgc": _fetch_icgc,
     "ign_es": _fetch_ign_es,
+    "ign_pnoa_tiles": _fetch_ign_pnoa_tiles,
     "naip": _fetch_naip,
     "osm_tiles": _fetch_osm_tiles,
 }
 # providers whose own module caches the result (skip the imagery-level cache for them)
-_SELF_CACHING = {"osm_tiles"}
+_SELF_CACHING = {"osm_tiles", "ign_pnoa_tiles"}
 
 
 # --------------------------------------------------------------------------- public API
@@ -441,6 +474,12 @@ def fetch_ortho(frame: LocalFrame, bbox_swne: tuple[float, float, float, float],
             log.warning("imagery: source %s failed: %s", name, exc)
             img = None
         if img is None:
+            continue
+        # A regional WMS answers outside its coverage with a blank (uniform) image, e.g. ICGC
+        # (Catalonia only) returns all-white tiles for the rest of Spain: try the next source.
+        if float(np.asarray(img.array).std()) < 1.0:
+            log.warning("imagery: source %s returned a blank image (outside its coverage?); "
+                        "trying the next source", name)
             continue
         img.source = name
         if not img.fetched:

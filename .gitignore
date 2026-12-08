@@ -1,8 +1,12 @@
 .vs/
 .vscode/
+.venv/
 Binaries/
 Intermediate/
 Build/
 ThirdParty/
 Content/
 PythonIntermediate/
+
+# SimDrive: Alicante projects (GIS sources, imagery, builds; recipes live in SimDrive/maps/)
+TwinModel/projects/alicante*/

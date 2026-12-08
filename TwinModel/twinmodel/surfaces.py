@@ -21,10 +21,11 @@ from typing import Iterable, Optional
 
 import numpy as np
 import shapely
+import shapely.errors
 import shapely.prepared
 from shapely import wkt as shapely_wkt
 from shapely.geometry import (GeometryCollection, LineString, MultiLineString, MultiPolygon,
-                              Point, Polygon, box)
+                              Point, Polygon, box, shape)
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import linemerge, nearest_points, substring, unary_union
 
@@ -47,6 +48,33 @@ MIN_SURFACE_AREA = 0.5  # m^2, drop slivers below this
 # it is paved as drivable instead of standing as a 15 cm curb across the traffic path
 SLIVER_MEAN_WIDTH_M = 0.4
 SLIVER_MAX_AREA = 30.0
+# SimDrive: raised necks thinner than this, with carriageway on most of their rim, are paved
+THIN_NECK_M = 0.5
+THIN_NECK_ROAD_SHARE = 0.6
+
+
+def _cut_thin_necks(geom, low):
+    """(raised geometry without its thin necks, [paved necks]). A neck is what a mitred opening
+    of width THIN_NECK_M removes (square corners survive a mitred opening) whose 0.5 m rim is
+    mostly carriageway: a strip between two pieces of road, not a sidewalk narrowing at a wall."""
+    if geom.is_empty or low is None or low.is_empty:
+        return geom, []
+    half = THIN_NECK_M / 2.0
+    opened = geom.buffer(-half, join_style="mitre", mitre_limit=MITRE_LIMIT).buffer(
+        half, join_style="mitre", mitre_limit=MITRE_LIMIT)
+    thin = _clean(geom.difference(opened))
+    if thin.is_empty:
+        return geom, []
+    necks = []
+    for part in _parts(thin):
+        if part.area < 0.01:
+            continue
+        rim = part.buffer(0.5).difference(geom)
+        if rim.area > 0 and rim.intersection(low).area / rim.area >= THIN_NECK_ROAD_SHARE:
+            necks.append(part)
+    if not necks:
+        return geom, []
+    return _clean(geom.difference(unary_union(necks)), min_area=MIN_SURFACE_AREA), necks
 SLIT_CLOSE_M = 0.25  # closing radius on the drivable surface (see build_surfaces step 2)
 MIN_ISLAND_AREA = 2.0   # m^2, smaller drivable holes are filled instead of becoming islands
 MAX_ISLAND_AREA = 400.0  # m^2, larger holes are city blocks (kept as holes, no island surface)
@@ -128,10 +156,32 @@ def _lines(geom: BaseGeometry) -> list[LineString]:
     return []
 
 
+def _simple_pieces(ref: LineString) -> list[LineString]:
+    """Consecutive pieces of ``ref`` that do not cross themselves, each overlapping the previous
+    one by a segment so their bands leave no gap at the joints."""
+    coords = list(ref.coords)
+    pieces, start = [], 0
+    i = start + 2
+    while i <= len(coords):
+        if not LineString(coords[start:i]).is_simple:
+            pieces.append(LineString(coords[start:i - 1]))
+            start = max(start + 1, i - 3)  # restart one segment back: overlap at the joint
+            i = start + 2
+            continue
+        i += 1
+    pieces.append(LineString(coords[start:]))
+    return [pc for pc in pieces if pc.length > 1e-6]
+
+
 def _side_band(ref: LineString, inner: float, outer: float, left: bool) -> Polygon | MultiPolygon:
     """Band between offsets ``inner`` and ``outer`` (both >= 0) on one side of ``ref``."""
     if outer - inner <= 1e-6:
         return Polygon()
+    if not ref.is_simple and len(ref.coords) > 2:
+        # GEOS's single-sided buffer drops whole stretches of a line that crosses itself (the
+        # Ronda del Castell round Alicante's San Fernando castle lost 40 % of its carriageway):
+        # band each self-free piece and join them
+        return _clean(unary_union([_side_band(pc, inner, outer, left) for pc in _simple_pieces(ref)]))
     sign = 1.0 if left else -1.0
     kw = dict(single_sided=True, join_style="mitre", mitre_limit=MITRE_LIMIT)
     outer_poly = ref.buffer(sign * outer, **kw)
@@ -596,7 +646,8 @@ def junction_plaza(model: TwinModel, j: Junction, arms: list[_Arm], buildings: B
     centre = (Point(float(ctr[0]), float(ctr[1])) if ctr
               else Point(*np.mean([a.p for a in arms], axis=0)))
     void = streetspace.corner_void(centre, buildings, plaza_radius)
-    near = buildings.intersection(centre.buffer(plaza_radius + P.streetspace.sidewalk_to_face_max_m + 1.0))
+    reach = centre.buffer(plaza_radius + P.streetspace.sidewalk_to_face_max_m + 1.0)
+    near = streetspace.local_buildings(buildings, reach.bounds, 1.0).intersection(reach)
     corridors: list[BaseGeometry] = []
     bands: list[BaseGeometry] = []
     keep: list[BaseGeometry] = []
@@ -1256,6 +1307,131 @@ def _lot_enclosure_classifier(model: TwinModel, carriageways: dict[str, BaseGeom
     return fraction
 
 
+def _at_grade_drivable(model: TwinModel, raised: BaseGeometry, lay: Optional[int],
+                       drivable_by_layer: dict, tol_m: float = 2.0) -> BaseGeometry:
+    """Drivable surface of *other* OSM layers that lies at the same height as ``raised`` (SimDrive).
+
+    A sidewalk is cut only by the drivable surface of its own layer, so where a ramp or a
+    road tagged ``layer=1`` meets the street at grade, its sidewalk stayed over the junction's
+    turning lanes (layer 0) and cars clipped the curb. Overlaps whose two surfaces are within
+    ``tol_m`` of each other are cut too; a real overpass (several metres up) is left alone."""
+    cuts = []
+    for other, g in drivable_by_layer.items():
+        if other == lay or g is None or g.is_empty:
+            continue
+        inter = raised.intersection(g)
+        if inter.is_empty:
+            continue
+        for part in _parts(_polygonal(inter)):
+            if part.area < 0.05:
+                continue
+            q = part.representative_point()
+            try:
+                dz = abs(float(model.sample_z(q.x, q.y, layer=lay)) - float(model.sample_z(q.x, q.y, layer=other)))
+            except Exception:  # noqa: BLE001  (sin cota: no tocar)
+                continue
+            if dz < tol_m:
+                cuts.append(part)
+    return _clean(unary_union(cuts)) if cuts else Polygon()
+
+
+TURN_CLEARANCE_M = 1.1  # SimDrive: half a car (0.95 m) + 15 cm from a junction lane's centre
+
+
+def _turn_clearance(model: TwinModel, connecting_ids: set, layer_of) -> dict:
+    """Per OSM layer, the band no sidewalk may enter (SimDrive): within ``TURN_CLEARANCE_M`` of every
+    driving lane's centre line on the junctions' connecting roads (a sidewalk corner there made
+    cars clip the curb while turning: 110 points left in AlicanteXL after the layer fix) and, on the
+    other roads, the driving lane itself (a sidewalk notch 0.27 m into a 3.8 m lane at a road link
+    caught a car on Arquebisbe Loaces). It is cut from the raised bands and paved."""
+    by_layer: dict = {}
+    for r in model.roads:
+        ref = shapely.force_2d(r.reference_line)
+        if ref.length <= 0:
+            continue
+        connecting = r.id in connecting_ids
+        for b in lane_bands(r):
+            if b.lane.type != "driving":
+                continue
+            off = 0.5 * (b.inner + b.outer)
+            half = max(TURN_CLEARANCE_M, 0.5 * b.lane.width) if connecting else 0.5 * b.lane.width - 0.02
+            if half <= 0.3:
+                continue
+            g = ref.offset_curve(off if b.left else -off, join_style="mitre", mitre_limit=2.0)
+            if g is not None and not g.is_empty:
+                by_layer.setdefault(layer_of(r), []).append(g.buffer(half, cap_style="flat"))
+    return {lay: unary_union(gs) for lay, gs in by_layer.items()}
+
+
+QUAY_MIN_Z_M = 0.8   # DEM height that is land, not water, inside the port polygon
+WATER_MAX_Z_M = 0.4  # DEM at or under this is sea: no ground fill over it (SimDrive)
+
+
+def _water_mask(model: TwinModel, bounds, step: float = 3.0):
+    """Polygons where the DEM is at sea level (SimDrive): the ground fill around a pier
+    reached 20 m over the dock and the boats (and the sea module then dropped the water
+    there). Empty without a DEM or where nothing is that low."""
+    if model.elevation is None:
+        return Polygon()
+    from rasterio import features as rfeatures
+    from affine import Affine
+    x0, y0, x1, y1 = bounds
+    xs = np.arange(x0 + step / 2, x1, step)
+    ys = np.arange(y1 - step / 2, y0, -step)
+    gx, gy = np.meshgrid(xs, ys)
+    z = np.asarray(model.sample_z(gx.ravel(), gy.ravel()), dtype=float).reshape(gx.shape)
+    water = np.isfinite(z) & (z <= WATER_MAX_Z_M)
+    if not water.any():
+        return Polygon()
+    t = Affine(step, 0, x0, 0, -step, y1)
+    polys = [shape(g) for g, v in rfeatures.shapes(water.astype(np.uint8), mask=water, transform=t) if v]
+    return _clean(unary_union(polys), min_area=50.0)
+
+
+def _plaza_quay_areas(model: TwinModel, extent, buildings, covered, parking, ground, trench):
+    """(plaza union, quay union, plaza fill, quay fill) from the lane graph's OSM areas (SimDrive).
+    The fills are the parts of those areas no surface covers yet (beyond the ground reach: the
+    open quays of the port, the middle of a large square); quay fill keeps to land (DEM above
+    ``QUAY_MIN_Z_M``) so it never paves over a dock basin."""
+    meta = model.metadata or {}
+    def union_of(key):
+        geoms = []
+        for w in meta.get(key, []) or []:
+            try:
+                geoms.append(shapely_wkt.loads(w))
+            except Exception:  # noqa: BLE001
+                continue
+        return _clean(unary_union(geoms)) if geoms else Polygon()
+    plaza_u, quay_u = union_of("plaza_areas_wkt"), union_of("quay_areas_wkt")
+    model.metadata["_promenade_u"] = union_of("promenade_areas_wkt")  # read by build_surfaces
+    taken = _clean(unary_union([g for g in (covered, parking, ground, trench, buildings) if g is not None and not g.is_empty]))
+    # SimDrive: parks and gardens are lawn, also where the street ground fill does not reach
+    # (the middle of a park), so the OSM trees of a park have ground to stand on; squares and
+    # port land win where they overlap a park
+    park_u = union_of("park_areas_wkt")
+    if not park_u.is_empty:
+        park_u = _clean(park_u.difference(unary_union([plaza_u, quay_u])), min_area=MIN_GROUND_AREA)
+    model.metadata["_park_u"] = park_u
+    model.metadata["_park_fill"] = (_clean(park_u.intersection(extent).difference(taken), min_area=MIN_GROUND_AREA)
+                                    if not park_u.is_empty else Polygon())
+    plaza_fill = quay_fill = Polygon()
+    if not plaza_u.is_empty:
+        plaza_fill = _clean(plaza_u.intersection(extent).difference(taken), min_area=MIN_GROUND_AREA)
+    if not quay_u.is_empty and model.elevation is not None:
+        q = _clean(quay_u.intersection(extent).difference(taken).difference(plaza_u), min_area=MIN_GROUND_AREA)
+        if not q.is_empty:
+            step = 3.0
+            x0, y0, x1, y1 = q.bounds
+            xs, ys = np.meshgrid(np.arange(x0, x1 + step, step), np.arange(y0, y1 + step, step))
+            zs = np.asarray(model.sample_z(xs.ravel(), ys.ravel()), dtype=float)
+            land = [box(x - step / 2, y - step / 2, x + step / 2, y + step / 2)
+                    for x, y, z in zip(xs.ravel(), ys.ravel(), zs) if np.isfinite(z) and z > QUAY_MIN_Z_M]
+            if land:
+                mask = unary_union(land).buffer(-0.5).buffer(0.5)
+                quay_fill = _clean(q.intersection(mask), min_area=MIN_GROUND_AREA)
+    return plaza_u, quay_u, plaza_fill, quay_fill
+
+
 def build_surfaces(model: TwinModel,
                    refined_drivable: Polygon | MultiPolygon | dict | None = None,
                    default_markings: bool = True,
@@ -1362,10 +1538,15 @@ def build_surfaces(model: TwinModel,
                 plaza_from = "lanegraph"
                 # keep-out: the widest effective sidewalk of the arms along every face
                 sw = round(max([w for a in arms for w in a.sidewalk] or [sw]), 3)
-                if sw not in keep_out_cache:
-                    keep_out_cache[sw] = _clean(buildings.buffer(sw, join_style="mitre",
-                                                                 mitre_limit=MITRE_LIMIT))
-                keep_out = keep_out_cache[sw]
+                # keep-out is only used against this plaza and this junction's cover: buffer the
+                # footprints within reach of them (a mitre buffer grows at most sw * MITRE_LIMIT),
+                # not the whole city's buildings (that was most of the surfaces stage in XL)
+                used = unary_union([g for g in (plaza, base) if g is not None and not g.is_empty])
+                if used.is_empty:
+                    used = base
+                keep_out = _clean(streetspace.local_buildings(buildings, used.bounds,
+                                                              sw * MITRE_LIMIT + 2.0)
+                                  .buffer(sw, join_style="mitre", mitre_limit=MITRE_LIMIT))
             else:
                 res = junction_plaza(model, j, arms, buildings, base, connecting_ids)
                 if res is not None:
@@ -1407,6 +1588,12 @@ def build_surfaces(model: TwinModel,
             poly = base
         j.tags["plaza_source"] = source
         j.tags["polygon_source"] = "surfaces"
+        island = j.tags.get("ring_island")  # a whole roundabout inside the junction (lanegraph)
+        if poly is not None and island:
+            cx, cy, r = island
+            cut = _clean(poly.difference(Point(cx, cy).buffer(r, quad_segs=32)))
+            if not cut.is_empty:
+                poly = cut
         j.polygon = poly
         if poly is not None:
             junction_polys[j.id] = poly
@@ -1551,6 +1738,35 @@ def build_surfaces(model: TwinModel,
     multi_layer = len(layer_groups) > 1
     drivable_by_layer = {lay: g for lay, g in layer_groups}
 
+    # SimDrive: a building whose corner intrudes on the ground-level carriageway (OSM footprint and
+    # lane graph disagree by a metre or two) put a wall across the turning lane: the autopilot
+    # drove into it and a student turning tight would too. Such footprints are trimmed back from
+    # the road (0.3 m). Only small intrusions (< 30 % of the footprint): a larger overlap is a
+    # passage under the building or a road drawn through a courtyard, left as it is.
+    ground = drivable_by_layer.get(0, drivable_by_layer.get(None, drivable)) if multi_layer else drivable
+    n_trimmed = 0
+    if model.buildings and ground is not None and not ground.is_empty:
+        cut = ground.buffer(0.3)
+        for b in model.buildings:
+            fp = b.footprint
+            if fp is None or fp.is_empty or not fp.intersects(ground):
+                continue
+            inter = fp.intersection(ground).area
+            if inter < 0.5 or inter >= 0.3 * fp.area:
+                continue
+            new = _clean(fp.difference(cut))
+            parts = _parts(new)
+            if not parts:
+                continue
+            biggest = max(parts, key=lambda g: g.area)
+            if biggest.area < 4.0:
+                continue
+            b.footprint = biggest
+            n_trimmed += 1
+        if n_trimmed:
+            buildings = _clean(unary_union([b.footprint for b in model.buildings]))
+    stats["buildings_trimmed_off_road"] = n_trimmed
+
     def part_layer(rids, jids) -> Optional[int]:
         """The OSM layer a raised/crossing surface belongs to (None in a single-layer model)."""
         if not multi_layer:
@@ -1646,6 +1862,8 @@ def build_surfaces(model: TwinModel,
             return part_layer([], [rid.split(":", 1)[1]])
         return part_layer([rid], [])
 
+    clearance = _turn_clearance(model, connecting_ids, lambda r: road_layer.get(r.id, 0))
+    stats["turn_clearance_cut_m2"] = 0.0
     for kind in ("sidewalk", "median", "verge"):
         items = raised_parts[kind]
         if not items:
@@ -1663,16 +1881,36 @@ def build_surfaces(model: TwinModel,
             cut_buildings = not buildings.is_empty and not (lay is not None and lay < 0)
             geom = _clean(unary_union([g for g, _ in group]))
             geom = _clean(geom.difference(low))
+            if multi_layer:
+                geom = _clean(geom.difference(_at_grade_drivable(model, geom, lay, drivable_by_layer)))
             if cut_buildings:
                 geom = _clean(geom.difference(buildings))
+            clear = clearance.get(lay if lay is not None else 0)
+            if clear is not None and not clear.is_empty and geom.intersects(clear):
+                cut = _clean(geom.intersection(clear))
+                geom = _clean(geom.difference(clear))
+                for part in _parts(cut):
+                    if part.area >= 0.05:
+                        paved_slivers.append((part, lay))  # paved: no hole where the corner was
+                        stats["turn_clearance_cut_m2"] += float(part.area)
             # close hairline gaps between neighbouring bands, then re-snap to the drivable boundary
             geom = _clean(geom.buffer(0.1, join_style="mitre").buffer(-0.1, join_style="mitre"))
             geom = _clean(geom.difference(low), min_area=MIN_SURFACE_AREA)
             if cut_buildings:
                 geom = _clean(geom.difference(buildings), min_area=MIN_SURFACE_AREA)
+            if clear is not None and not clear.is_empty:
+                geom = _clean(geom.difference(clear), min_area=MIN_SURFACE_AREA)
             if kind == "verge" and not sidewalk_so_far.is_empty:
                 # sidewalk wins where the two meet (corner aprons): sidewalk ∩ verge = 0
                 geom = _clean(geom.difference(sidewalk_so_far), min_area=MIN_SURFACE_AREA)
+            # SimDrive: a thin tongue still joined to a big band (the hairline gap between an arm
+            # and its junction polygon, filled by the corner sidewalk) is the same 15 cm kerb
+            # across the lane as a loose sliver; the part check below never sees it, so cut the
+            # necks thinner than THIN_NECK_M that lie between carriageway and pave them
+            geom, necks = _cut_thin_necks(geom, low)
+            for part in necks:
+                paved_slivers.append((part, lay))
+                stats["thin_necks_paved"] = stats.get("thin_necks_paved", 0) + 1
             for part in _parts(geom):
                 if (part.area <= SLIVER_MAX_AREA
                         and part.area / max(part.length / 2.0, 1e-6) < SLIVER_MEAN_WIDTH_M):
@@ -1781,11 +2019,64 @@ def build_surfaces(model: TwinModel,
         if not trench.is_empty:
             ground = _clean(ground.difference(trench), min_area=MIN_GROUND_AREA)
         ground = _keep_touching(ground, covered)
-        for k, part in enumerate(_parts(ground)):
-            model.surfaces.append(Surface(id=f"ground_{k}", kind="ground", geometry=part,
-                                          z_offset=ground_z, source="osm_tags", confidence=0.5,
-                                          tags={"layer": ground_layer} if multi_layer else {}))
-            ground_area += part.area
+        water = _water_mask(model, extent.bounds)
+        if not water.is_empty:
+            ground = _clean(ground.difference(water), min_area=MIN_GROUND_AREA)
+            stats["ground_over_water_removed"] = True
+        # SimDrive: OSM pedestrian areas / squares are paved plazas and port land is concrete
+        # quay, not lawn (the Explanada de España read as a lawn, the port's quays as nothing)
+        plaza_u, quay_u, plaza_fill, quay_fill = _plaza_quay_areas(
+            model, extent, buildings, covered, parking, ground, trench)
+        pieces = []
+        rest = ground
+        prom_u = model.metadata.pop("_promenade_u", Polygon())
+        park_u = model.metadata.pop("_park_u", Polygon())
+        park_fill = model.metadata.pop("_park_fill", Polygon())
+        if not prom_u.is_empty:
+            pieces.append(("promenade", _clean(plaza_fill.intersection(prom_u), min_area=MIN_GROUND_AREA)))
+            plaza_fill = _clean(plaza_fill.difference(prom_u), min_area=MIN_GROUND_AREA)
+        for kind, area_u in (("promenade", prom_u), ("plaza", plaza_u), ("quay", quay_u), ("lawn", park_u)):
+            if not area_u.is_empty and not rest.is_empty:
+                pieces.append((kind, _clean(rest.intersection(area_u), min_area=MIN_GROUND_AREA)))
+                rest = _clean(rest.difference(area_u), min_area=MIN_GROUND_AREA)
+        if not water.is_empty:
+            plaza_fill = _clean(plaza_fill.difference(water), min_area=MIN_GROUND_AREA)
+            quay_fill = _clean(quay_fill.difference(water), min_area=MIN_GROUND_AREA)
+            park_fill = _clean(park_fill.difference(water), min_area=MIN_GROUND_AREA)
+        pieces = [("ground", rest)] + pieces + [("plaza", plaza_fill), ("quay", quay_fill), ("lawn", park_fill)]
+        stats["park_lawn_area"] = float(sum(g.area for kind, g in pieces if kind == "lawn"))
+        # SimDrive: OSM stairs (their steps are built by the exporter) take their band out of
+        # the fill under them
+        stairs_u = Polygon()
+        for st in (model.metadata or {}).get("stairs", []) or []:
+            try:
+                line = shapely_wkt.loads(st["wkt"])
+            except Exception:  # noqa: BLE001
+                continue
+            band = line.buffer(st["width"] / 2.0, cap_style="flat", join_style="mitre")
+            band = _clean(band.difference(drivable).difference(buildings), min_area=1.0)
+            if band.is_empty:
+                continue
+            stairs_u = stairs_u.union(band)
+            model.surfaces.append(Surface(id=st["id"], kind="stairs", geometry=band, z_offset=0.0,
+                                          source="osm_tags", confidence=0.6,
+                                          tags={"line_wkt": line.wkt, "width": st["width"],
+                                                "step_count": st.get("step_count"), "name": st.get("name", "")}))
+            stats["stairs"] = stats.get("stairs", 0) + 1
+        if not stairs_u.is_empty:
+            pieces = [(kind, _clean(g.difference(stairs_u), min_area=MIN_GROUND_AREA)) for kind, g in pieces]
+        k = 0
+        for kind, geom in pieces:
+            for part in _parts(geom):
+                model.surfaces.append(Surface(id=f"{kind}_{k}", kind=kind, geometry=part,
+                                              z_offset=0.0 if kind == "quay" else ground_z,
+                                              source="osm_tags", confidence=0.5,
+                                              tags={"layer": ground_layer} if multi_layer else {}))
+                k += 1
+                if kind == "ground":
+                    ground_area += part.area
+                else:
+                    stats[kind + "_area"] = stats.get(kind + "_area", 0.0) + float(part.area)
     # 5b. tunnel enclosures: walls + ceiling over every tunnel road (their own surface kinds)
     if tunnel_roads:
         model.surfaces.extend(tunnel_enclosure(model, tunnel_roads, trench))
@@ -1826,9 +2117,22 @@ def build_surfaces(model: TwinModel,
             continue
         for mk in road_markings(r, default_markings=default_markings):
             g = mk.geometry
-            if clip_out is not None:
-                g = g.difference(clip_out)
-            g = g.intersection(keep_in)
+            try:
+                if clip_out is not None:
+                    g = g.difference(clip_out)
+                g = g.intersection(keep_in)
+            except shapely.errors.GEOSException:
+                # a self-touching marking line (tight curve on a wide road) can trip GEOS's
+                # overlay ("side location conflict"); repaired inputs and a fixed precision
+                # grid overlay cleanly, and losing one marking must never fail the build
+                try:
+                    g = shapely.set_precision(shapely.make_valid(mk.geometry), 0.001)
+                    if clip_out is not None:
+                        g = g.difference(shapely.set_precision(shapely.make_valid(clip_out), 0.001))
+                    g = g.intersection(shapely.set_precision(shapely.make_valid(keep_in), 0.001))
+                except shapely.errors.GEOSException:
+                    log.warning("marking on road %s dropped: overlay failed", r.id)
+                    continue
             for line in _lines(g):
                 if line.length > 0.3:
                     model.markings.append(Marking(kind=mk.kind, color=mk.color, width=mk.width,
@@ -1875,3 +2179,70 @@ def build_surfaces(model: TwinModel,
              stats["drivable_area"], stats["sidewalk_area"], stats["ground_area"], stats["island_count"],
              stats["curb_length"], stats["marking_count"], n_plaza, len(junction_polys))
     return model
+
+
+LAWN_EXG = 0.07        # SimDrive: excess-green index (2g - r - b on normalised rgb) that reads as lawn
+LAWN_MIN_AREA = 12.0   # m2: smaller green specks (a planter, a tree's shade) stay paved
+LAWN_STEP_M = 1.0      # analysis grid
+
+
+def split_lawn(model: TwinModel, ortho) -> dict:
+    """Ground fill is lawn only where the orthophoto is green (SimDrive): every ``ground``
+    surface is split into ``lawn`` (green in the photo) and paved ``ground`` (the rest; the
+    baker paves it). Before, every gap between buildings and streets read as a lawn."""
+    from rasterio import features as rfeatures
+    from affine import Affine
+    grounds = [s for s in model.surfaces if s.kind == "ground"]
+    if not grounds or ortho is None:
+        return {}
+    x0, y0, x1, y1 = unary_union([s.geometry for s in grounds]).bounds
+    nx, ny = int((x1 - x0) / LAWN_STEP_M) + 1, int((y1 - y0) / LAWN_STEP_M) + 1
+    xs = x0 + (np.arange(nx) + 0.5) * LAWN_STEP_M
+    ys = y1 - (np.arange(ny) + 0.5) * LAWN_STEP_M          # north row first (raster order)
+    gx, gy = np.meshgrid(xs, ys)
+    r_, c_ = ortho.xy_to_rc(gx, gy)
+    ri = np.clip(np.round(r_).astype(int), 0, ortho.height - 1)
+    ci = np.clip(np.round(c_).astype(int), 0, ortho.width - 1)
+    rgb = ortho.array[ri, ci].astype(float)
+    s = rgb.sum(axis=2) + 1e-6
+    r, g, b = rgb[..., 0] / s, rgb[..., 1] / s, rgb[..., 2] / s
+    # vegetation: green dominates red and blue and is bright enough (the dark teal sea and
+    # deep shade have g ~ b)
+    green = ((2 * g - r - b) > LAWN_EXG) & (g > 1.08 * b) & (rgb.mean(axis=2) > 45)
+    # morphology on the raster (opening, then drop small specks): polygon buffers on a mask
+    # with thousands of holes took tens of minutes
+    from scipy import ndimage
+    green = ndimage.binary_opening(green, iterations=1)
+    lab, n = ndimage.label(green)
+    if n:
+        sizes = ndimage.sum(green, lab, index=np.arange(1, n + 1)) * LAWN_STEP_M ** 2
+        green = np.isin(lab, np.nonzero(sizes >= LAWN_MIN_AREA)[0] + 1)
+    transform = Affine(LAWN_STEP_M, 0, x0, 0, -LAWN_STEP_M, y1)
+    polys = [shape(geom) for geom, v in rfeatures.shapes(green.astype(np.uint8), mask=green, transform=transform) if v]
+    lawn_u = shapely.MultiPolygon([p for p in polys if p.geom_type == "Polygon"]) if polys else Polygon()
+    if not lawn_u.is_valid:
+        lawn_u = lawn_u.buffer(0)
+    tree = shapely.STRtree(polys) if polys else None
+    stats = {"lawn_area": 0.0, "paved_ground_area": 0.0}
+    out = []
+    for srf in model.surfaces:
+        near = [polys[i] for i in tree.query(srf.geometry)] if (tree is not None and srf.kind == "ground") else []
+        if srf.kind != "ground" or not near:
+            out.append(srf)
+            if srf.kind == "ground":
+                stats["paved_ground_area"] += float(srf.geometry.area)
+            continue
+        lawn = _clean(srf.geometry.intersection(unary_union(near)), min_area=LAWN_MIN_AREA)
+        rest = _clean(srf.geometry.difference(lawn), min_area=MIN_GROUND_AREA) if not lawn.is_empty else srf.geometry
+        for k, part in enumerate(_parts(rest)):
+            out.append(Surface(id=f"{srf.id}_p{k}", kind="ground", geometry=part, z_offset=srf.z_offset,
+                               source=srf.source, confidence=srf.confidence, tags=dict(srf.tags)))
+            stats["paved_ground_area"] += float(part.area)
+        for k, part in enumerate(_parts(lawn)):
+            out.append(Surface(id=f"{srf.id}_l{k}", kind="lawn", geometry=part, z_offset=srf.z_offset,
+                               source="imagery", confidence=srf.confidence, tags=dict(srf.tags)))
+            stats["lawn_area"] += float(part.area)
+    model.surfaces = out
+    model.metadata.setdefault("surfaces", {}).update(stats)
+    log.info("lawn: %.0f m2 green in the photo, %.0f m2 paved ground", stats["lawn_area"], stats["paved_ground_area"])
+    return stats

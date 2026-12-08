@@ -227,15 +227,24 @@ class GMM:
             out[:, j] = -0.5 * np.einsum("ni,ij,nj->n", dx, icov[j], dx) - 0.5 * logdet[j] + np.log(w[j])
         return out
 
+    # SimDrive: pixels per block. The whole orthophoto of a city in one go needed N x k float64
+    # arrays and their temporaries (~55 GB for AlicanteXL with k=8) and paged for hours.
+    LOGPDF_CHUNK = 2_000_000
+
     def logpdf(self, X: np.ndarray) -> np.ndarray:
-        X2 = X.reshape(-1, X.shape[-1]).astype(np.float64)
-        out = np.empty((X2.shape[0], len(self.w)))
-        for j in range(len(self.w)):
-            dx = X2 - self.mu[j]
-            out[:, j] = (-0.5 * np.einsum("ni,ij,nj->n", dx, self.icov[j], dx)
-                         - 0.5 * self.logdet[j] + np.log(self.w[j]))
-        m = out.max(1)
-        return (m + np.log(np.exp(out - m[:, None]).sum(1))).reshape(X.shape[:-1])
+        flat = X.reshape(-1, X.shape[-1])
+        result = np.empty(flat.shape[0], dtype=np.float64)
+        logw = np.log(self.w)
+        for start in range(0, flat.shape[0], self.LOGPDF_CHUNK):
+            X2 = flat[start:start + self.LOGPDF_CHUNK].astype(np.float64)
+            out = np.empty((X2.shape[0], len(self.w)))
+            for j in range(len(self.w)):
+                dx = X2 - self.mu[j]
+                out[:, j] = (-0.5 * np.einsum("ni,ij,nj->n", dx, self.icov[j], dx)
+                             - 0.5 * self.logdet[j] + logw[j])
+            m = out.max(1)
+            result[start:start + X2.shape[0]] = m + np.log(np.exp(out - m[:, None]).sum(1))
+        return result.reshape(X.shape[:-1])
 
 
 def signed_distance(prior_raster: np.ndarray, px_m: float) -> np.ndarray:

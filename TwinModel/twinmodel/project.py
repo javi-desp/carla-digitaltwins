@@ -124,6 +124,8 @@ class Project:
         if spec['source']['mode'] == 'osm':
             inputs['sources'] = {name: checksum(self.path('sources/'+name)) for name in
                                 ('osm.json', 'dem.npz', 'imagery.tif', 'acquisition.json')}
+            if spec['build'].get('sea'):
+                inputs['sources']['coast.json'] = checksum(self.path('sources/coast.json'))
         if stage == 'export':
             inputs['model'] = checksum(self.path('build/model'))
             inputs['exporter'] = checksum(ROOT/'twinmodel/export/ue.py')
@@ -225,6 +227,18 @@ class Project:
                      '--profile', profile, '--mask-method', settings.get('mask_method', 'classical'), '--quick', *options])
         if code:
             raise ValueError(f'Model build failed ({code})')
+        if settings.get('sea'):
+            # coastal twin: water, piers and beaches from the pinned coastline download
+            from .sea import build_sea
+            from .model import TwinModel
+            from .frame import LocalFrame
+            twin = work/f'{name}.twin'
+            frame = LocalFrame(self.spec['frame']['origin_lat'], self.spec['frame']['origin_lon']) \
+                if self.spec.get('frame') else LocalFrame.from_bbox(*self.spec['source']['bbox'])
+            model = TwinModel.load(twin)
+            write(twin/'sea.geojson', build_sea(read(self.path('sources/coast.json')), frame, model))
+            if model.metadata.get('sea', {}).get('fill_surfaces_trimmed'):
+                model.save(twin)  # SimDrive: fill surfaces trimmed to the coastline
 
 
 def create(args):

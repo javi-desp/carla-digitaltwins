@@ -15,6 +15,7 @@ import numpy as np
 from shapely import prepared
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 
 from . import profiles
 
@@ -60,6 +61,30 @@ def street_void(model, extent: Polygon | None = None, pad: float | None = None) 
     return extent.difference(building_union(model, pad))
 
 
+_LOCAL_CACHE: list = [None, None, None]  # [buildings object, its parts, STRtree over them]
+
+
+def local_buildings(buildings, bounds, margin: float = 0.0):
+    """The footprints of ``buildings`` (a union of disjoint polygons) whose bounding box meets
+    ``bounds`` grown by ``margin``, as one geometry. Inside that box it is the same geometry as
+    ``buildings``: rays, differences and intersections confined to it give identical results, at a
+    fraction of the cost of the whole city's union (11k footprints in AlicanteXL)."""
+    if buildings is None or buildings.is_empty:
+        return buildings
+    if _LOCAL_CACHE[0] is not buildings:
+        parts = list(getattr(buildings, "geoms", [buildings]))
+        _LOCAL_CACHE[:] = [buildings, parts, STRtree(parts)]
+    parts, tree = _LOCAL_CACHE[1], _LOCAL_CACHE[2]
+    if len(parts) < 64:
+        return buildings
+    minx, miny, maxx, maxy = bounds
+    idx = tree.query(box(minx - margin, miny - margin, maxx + margin, maxy + margin))
+    if len(idx) == 0:
+        return Polygon()
+    sel = [parts[i] for i in sorted(idx)]
+    return sel[0] if len(sel) == 1 else MultiPolygon(sel)
+
+
 def _samples(line: LineString, step: float):
     n = max(2, int(math.ceil(line.length / step)) + 1)
     s = np.linspace(0.0, line.length, n)
@@ -98,6 +123,10 @@ def face_distances(line: LineString, buildings, side: Side, step: float | None =
         s, pts, tang = _samples_in(line, step, *s_range)
     out = np.full(len(s), np.nan)
     if buildings is None or buildings.is_empty:
+        return s, out
+    # only the buildings a ray can reach (every ray is at most max_dist long)
+    buildings = local_buildings(buildings, line.bounds, max_dist + 1.0)
+    if buildings.is_empty:
         return s, out
     prep = prepared.prep(buildings)
     prep_block = prepared.prep(blockers) if blockers is not None and not blockers.is_empty else None
@@ -159,7 +188,9 @@ def corner_void(centre: Point, buildings, radius: float | None = None) -> Polygo
     if radius is None:
         radius = profiles.get().junction.plaza_radius_m
     disc = centre.buffer(radius, quad_segs=32)
-    return disc if buildings is None or buildings.is_empty else disc.difference(buildings)
+    if buildings is None or buildings.is_empty:
+        return disc
+    return disc.difference(local_buildings(buildings, disc.bounds, 1.0))
 
 
 def canyon_extent(line: LineString, buildings, widths: tuple[float, float], step: float = 1.0,

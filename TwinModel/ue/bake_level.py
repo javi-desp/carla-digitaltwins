@@ -56,7 +56,15 @@ MESH_ROOT = "/Game/Carla/Static/{semantic}/Twins/{name}"
 # in tests/test_twin_materials.py); see that module's docstring for why every entry is there.
 MATERIAL_PARENTS = twin_materials.MATERIAL_PARENTS
 SKY_BP = "/Game/Carla/Blueprints/LevelDesign/BP_Carla_Sky.BP_Carla_Sky_C"
-NO_COLLISION_KINDS = {"marking_white", "marking_yellow"}
+NO_COLLISION_KINDS = {"marking_white", "marking_yellow", "water"}
+NO_NANITE_KINDS = {"water"}  # animated waves (world position offset): kept off Nanite
+# SimDrive: thin pieces get no mesh distance field. Building one at 8x took 16-20 s per tile at
+# run time (the first practice after a bake froze the server for ~70 min in AlicanteXL: risers,
+# markings and curbs were 80 % of it) and they add nothing to Lumen's lighting.
+NO_DISTANCE_FIELD_KINDS = {"riser", "curb", "marking_white", "marking_yellow", "crossing"}
+NAV_KINDS = {"drivable", "parking", "crossing", "sidewalk", "island", "median", "verge", "ground", "plaza", "quay", "lawn", "stairs", "promenade"}
+NO_NAV_KINDS = {"water", "seabed", "farland", "pier"}  # the sea, the land around the map and the
+# marina pontoons (7 % of random walker spots landed on them): no walkers
 
 
 def log(msg):
@@ -193,6 +201,7 @@ def make_material_instances(name, materials, mat_dir):
     """
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     unreal.EditorAssetLibrary.make_directory(mat_dir)
+    import_twin_textures(tools)
     out = {}
     for key in sorted(materials):
         variants = twin_materials.pool(key)
@@ -214,6 +223,7 @@ def make_material_instances(name, materials, mat_dir):
                                          unreal.MaterialInstanceConstantFactoryNew())
             unreal.MaterialEditingLibrary.set_material_instance_parent(mic, parent)
             scalars = mic_scalars(key, parent, name, i)
+            scalars.update(getattr(twin_materials, "SCALAR_OVERRIDES", {}).get(key, {}))
             # MaterialEditingLibrary.set_material_instance_scalar_parameter_value refuses
             # names it cannot resolve on the parent (these masters route parameters
             # through material functions/layers), so write the override array directly --
@@ -226,6 +236,26 @@ def make_material_instances(name, materials, mat_dir):
                 e.set_editor_property("parameter_value", float(val))
                 entries.append(e)
             mic.set_editor_property("scalar_parameter_values", entries)
+            textures = []
+            for pname, tpath in sorted(twin_materials.TEXTURE_OVERRIDES.get(key, {}).items()):
+                tex = load_asset(tpath) if asset_exists(tpath) else None
+                if tex is None:
+                    warn("texture %s missing; %s keeps its parent's %s" % (tpath, mi_name, pname))
+                    continue
+                t = unreal.TextureParameterValue()
+                t.set_editor_property("parameter_info", unreal.MaterialParameterInfo(name=pname))
+                t.set_editor_property("parameter_value", tex)
+                textures.append(t)
+            if textures or twin_materials.TEXTURE_OVERRIDES.get(key) is not None:
+                mic.set_editor_property("texture_parameter_values", textures)
+            vectors = []
+            for pname, rgba in sorted(getattr(twin_materials, "VECTOR_OVERRIDES", {}).get(key, {}).items()):
+                v = unreal.VectorParameterValue()
+                v.set_editor_property("parameter_info", unreal.MaterialParameterInfo(name=pname))
+                v.set_editor_property("parameter_value", unreal.LinearColor(*rgba))
+                vectors.append(v)
+            if vectors:
+                mic.set_editor_property("vector_parameter_values", vectors)
             unreal.MaterialEditingLibrary.update_material_instance(mic)
             unreal.EditorAssetLibrary.save_asset(mi_path, only_if_is_dirty=False)
             log("  %s -> %s%s" % (mi_name, ppath.rsplit("/", 1)[-1].split(".")[0],
@@ -233,6 +263,29 @@ def make_material_instances(name, materials, mat_dir):
                                   if scalars else ""))
             out.setdefault(key, []).append(mic)
     return out
+
+
+def import_twin_textures(tools):
+    """SimDrive: textures of our own (the Explanada's mosaic) imported from ue/assets once."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for dest, png in sorted(getattr(twin_materials, "TEXTURE_IMPORTS", {}).items()):
+        if asset_exists(dest):
+            continue
+        src = os.path.join(here, "assets", png)
+        if not os.path.exists(src):
+            warn("texture source %s missing (run ue/assets/make_explanada.py)" % src)
+            continue
+        folder, name = dest.rsplit("/", 1)
+        unreal.EditorAssetLibrary.make_directory(folder)
+        task = unreal.AssetImportTask()
+        task.set_editor_property("filename", src)
+        task.set_editor_property("destination_path", folder)
+        task.set_editor_property("destination_name", name)
+        task.set_editor_property("automated", True)
+        task.set_editor_property("replace_existing", True)
+        task.set_editor_property("save", True)
+        tools.import_asset_tasks([task])
+        log("  imported texture %s" % dest)
 
 
 def asset_key(a):
@@ -386,9 +439,10 @@ def finish_mesh(mesh, mic, kind, nanite=True):
     if sms is not None:
         try:
             bsettings = sms.get_lod_build_settings(mesh, 0)
-            bsettings.set_editor_property("distance_field_resolution_scale", 8.0)
+            df_scale = 0.0 if kind in NO_DISTANCE_FIELD_KINDS else 8.0
+            bsettings.set_editor_property("distance_field_resolution_scale", df_scale)
             sms.set_lod_build_settings(mesh, 0, bsettings)
-            info["distance_field_scale"] = 8.0
+            info["distance_field_scale"] = df_scale
         except Exception as exc:
             warn("distance field scale: %s" % exc)
     # collision
@@ -649,6 +703,10 @@ def place(world, manifest, mesh_paths, name):
         smc.set_editor_property("mobility", unreal.ComponentMobility.STATIC)
         if not smc.set_static_mesh(mesh):
             smc.set_editor_property("static_mesh", mesh)
+        if a["kind"] in NO_NAV_KINDS:
+            # the sea and the land around the map: no navmesh on them, or walkers spawn on the
+            # seabed (23 % of random walker spots on Alicante's first sea bake)
+            smc.set_editor_property("can_ever_affect_navigation", False)
         if a["kind"] == "boundary":
             # collision-only wall around the terrain apron: invisible to every camera
             # (hidden actors are not rendered, so segmentation never sees it), still solid
@@ -746,8 +804,49 @@ FAMILIES = {
         "mid_corner": ["Mid/SM_Skysc19_Mid_Corner"], "top": ["Top/SM_Skysc19_Top_Wall"],
         "top_corner": ["Top/SM_Skysc19_Top_Corner"],
     },
+    # classic stone block: ornate windows, cornice (500 x 380 cm modules) over the plain stone
+    # colonnade of Skysc23.
+    "Skysc22": {
+        "bottom": ["Btt/SM_Skysc23_Btt_Wall"],
+        "bottom_corner": ["Btt/SM_Skysc23_Btt_Corner_A", "Btt/SM_Skysc23_Btt_Corner_B"],
+        "door": ["Btt/SM_Skysc23_Btt_Door_A", "Btt/SM_Skysc23_Btt_Door_B"],
+        "mid": ["Mid/SM_Skysc22_Mid_Wall"], "mid_corner": ["Mid/SM_Skysc22_Mid_Corner"],
+        "top": ["Top/SM_Skysc22_Top_Wall"], "top_corner": ["Top/SM_Skysc22_Top_Corner"],
+    },
+    # same storeys over generic glass shopfronts with awnings (Shop01, 6 m)
+    "Skysc22Shops": {
+        "bottom": ["Btt/SM_Shop01_Btt_Wall_A", "Btt/SM_Shop01_Btt_Wall_B", "Btt/SM_Shop01_Btt_Wall_C",
+                   "Btt/SM_Shop01_Btt_Wall_E"],
+        "bottom_corner": ["Btt/SM_Shop01_Btt_Corner_A"],
+        "door": ["Btt/SM_Shop01_Btt_Door_A"],
+        "mid": ["Mid/SM_Skysc22_Mid_Wall"], "mid_corner": ["Mid/SM_Skysc22_Mid_Corner"],
+        "top": ["Top/SM_Skysc22_Top_Wall"], "top_corner": ["Top/SM_Skysc22_Top_Corner"],
+    },
+    # light plastered residential with shop awnings (500 x 500 cm modules). The kit has no
+    # upper-storey corners, so the last module of each segment reuses a wall atom.
+    # Its own ground-floor wall carries a "GRAND HOTEL" plaque, so the storeys sit on Shop01.
+    "Skysc20": {
+        "bottom": ["Btt/SM_Shop01_Btt_Wall_A", "Btt/SM_Shop01_Btt_Wall_B", "Btt/SM_Shop01_Btt_Wall_E"],
+        "bottom_corner": ["Btt/SM_Shop01_Btt_Corner_A"],
+        "door": ["Btt/SM_Shop01_Btt_Door_A"],
+        "mid": ["Mid/SM_Skysc20_Mid_Wall_A", "Mid/SM_Skysc20_Mid_Wall_B"],
+        "mid_corner": ["Mid/SM_Skysc20_Mid_Wall_B"],
+        "top": ["Top/SM_Skysc20_Top_Wall"], "top_corner": ["Top/SM_Skysc20_Top_Wall"],
+    },
 }
 DEFAULT_FAMILY = "Skysc21"
+# Regional facade mixes, chosen with TWIN_FACADE_STYLE (default: the original Eixample look).
+# "mediterranean" (e.g. Alicante): stone and plaster residential blocks with shops below;
+# glass only for buildings OSM tags as offices.
+FACADE_STYLE = os.environ.get("TWIN_FACADE_STYLE", "").strip().lower()
+STYLE_DEFAULT_FAMILIES = {
+    "mediterranean": ["Skysc22", "Skysc20", "Skysc22Shops", "Skysc20"],
+}
+STYLE_CATEGORY_FAMILIES = {
+    "mediterranean": {"office": ["Skysc19", "Skysc22"], "commercial": ["Skysc22Shops", "Skysc20"],
+                      "retail": ["Skysc22Shops", "Skysc20"], "public": ["Skysc22"],
+                      "civic": ["Skysc22"], "hotel": ["Skysc22", "Skysc20"]},
+}
 # The filler quad (short segments + slope band) is scaled non-uniformly, so whatever it
 # carries gets stretched: an atom's baked atlas turns into streaks (out/look_demo/iter3/tl_0),
 # a plain painted plaster reads as a party wall. Tiling materials only.
@@ -795,6 +894,10 @@ def snap_height_cm(h_cm, dims):
 
 
 def family_for(b):
+    if FACADE_STYLE in STYLE_DEFAULT_FAMILIES:
+        cands = STYLE_CATEGORY_FAMILIES[FACADE_STYLE].get(b.get("category") or "",
+                                                          STYLE_DEFAULT_FAMILIES[FACADE_STYLE])
+        return cands[int(b.get("id", 0)) % len(cands)]
     cands = CATEGORY_FAMILIES.get(b.get("category") or "", [DEFAULT_FAMILY])
     return cands[int(b.get("id", 0)) % len(cands)]
 
@@ -885,9 +988,16 @@ def place_buildings(world, manifest, name, mats, roof_material=None):
     """
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import twin_buildings
+    import facade_collision
 
     report = {"buildings": 0, "instances": 0, "roofs": 0, "families": {}, "skipped": 0,
               "hosts_over_limit": 0}
+    # SimDrive: the shop modules' convex hull reached 2 m into the street (awnings); collide with
+    # the real geometry instead (shared assets: a no-op once applied)
+    try:
+        report["facade_collision_changed"] = facade_collision.fix(True)
+    except Exception as exc:  # noqa: BLE001
+        warn("facade collision: %s" % exc)
     blds = [b for b in manifest.get("buildings", ()) if b.get("rings_ue")]
     if not blds:
         warn("manifest has no buildings; nothing to generate")
@@ -1221,7 +1331,11 @@ def setup_navigation(manifest, name, map_root=MAP_ROOT):
     """
     level = "%s/%s/%s" % (map_root.rstrip("/"), name, name)
     eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-    boxes = [a["bbox_ue"] for a in manifest["assets"] if a.get("bbox_ue")]
+    # only what people walk on: the quay walls and piers of a coastal twin reach kilometres out
+    # and blew the navmesh past Recast's tile limit (AlicanteGrande: 1.09 M tiles > 1 048 576),
+    # which truncates it and leaves streets without walkers
+    boxes = [a["bbox_ue"] for a in manifest["assets"] if a.get("bbox_ue")
+             and a.get("kind") in NAV_KINDS]
     if not boxes:
         warn("manifest carries no bbox_ue; leaving the level without navigation")
         return None
@@ -1277,13 +1391,17 @@ def build_navigation_data(name, map_root=MAP_ROOT):
     external actors, which the commandlet running this script still has open.
     """
     level = "%s/%s/%s" % (map_root.rstrip("/"), name, name)
-    editor = os.path.join(unreal.Paths.engine_dir(), "Binaries", "Linux", "UnrealEditor")
+    if sys.platform == "win32":
+        editor = os.path.join(unreal.Paths.engine_dir(), "Binaries", "Win64", "UnrealEditor-Cmd.exe")
+    else:
+        editor = os.path.join(unreal.Paths.engine_dir(), "Binaries", "Linux", "UnrealEditor")
+    editor = os.path.abspath(editor)
     uproject = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
     done = {}
     for builder in NAV_BUILDERS:
         cmd = [editor, uproject, level, "-run=WorldPartitionBuilderCommandlet",
                "-Builder=%s" % builder, "-SCCProvider=None", "-nullrhi", "-unattended"]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         done[builder] = proc.returncode == 0
         if proc.returncode != 0:
             tail = (proc.stdout or proc.stderr or "").strip().splitlines()
@@ -1358,7 +1476,8 @@ def main(argv):
         variants = mats.get(asset_key(a)) or mats.get("road")
         mic, vi = pick_variant(name, a, variants)
         variant_of[asset_name] = vi
-        info = finish_mesh(mesh, mic, a["kind"], nanite=not args.no_nanite)
+        info = finish_mesh(mesh, mic, a["kind"],
+                           nanite=not args.no_nanite and a["kind"] not in NO_NANITE_KINDS)
         info["path"] = path
         info["variant"] = vi
         report["assets"][asset_name] = info

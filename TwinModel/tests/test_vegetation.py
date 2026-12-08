@@ -139,7 +139,23 @@ def test_footing_clearance_rejects_location_that_only_fits_trunk():
     m=model();m.surfaces.append(Surface('walk','sidewalk',box(0,4,100,10)))
     m.objects=[PointObject('street','tree',Point(20,5.1))]
     assert plan(m,{'sidewalk_footing':None})['points']
-    assert plan(m)['review'][0]['reason']=='road_or_cycle_lane'
+    assert plan(m,{'osm_nudge_m':0})['review'][0]['reason']=='road_or_cycle_lane'
+    # SimDrive: with the default nudge it moves onto the pavement where the whole surround fits
+    r=plan(m)['points'][0]
+    assert r['original_position']==[20,5.1] and 0<r['nudged_m']<=2 and r['footing']
+
+
+def test_osm_tree_on_carriageway_edge_is_nudged_onto_pavement():
+    m=model();m.objects=[PointObject('t','tree',Point(30,9))]  # 1 m short of the ground (y>=10)
+    r=plan(m)['points'][0]
+    assert r['original_position']==[30,9] and r['position'][1]>=10.6 and r['nudged_m']<=2
+    assert plan(m)==plan(m)
+
+
+def test_manual_position_is_never_nudged():
+    m=model();m.objects=[]
+    p=plan(m,{'overrides':{'manual:1':{'position':[30,9]}}})
+    assert not p['points'] and p['review'][0]['position']==[30,9]
 
 
 def test_footing_not_scaled_by_random_tree_growth():

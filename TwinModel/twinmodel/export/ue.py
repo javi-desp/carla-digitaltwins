@@ -55,7 +55,14 @@ KIND_MATERIAL: dict[str, tuple[str, str]] = {
     "island": ("sidewalk", "SideWalk"),
     "median": ("sidewalk", "SideWalk"),
     "verge": ("grass", "Terrain"),
-    "ground": ("ground", "Terrain"),
+    # SimDrive: the ground fill is paved; it is lawn only where the photo is green ("lawn")
+    "ground": ("paved", "Terrain"),
+    "lawn": ("grass", "Terrain"),
+    "stairs": ("plaza", "SideWalk"),   # SimDrive: steps built by _add_stairs
+    "promenade": ("explanada", "SideWalk"),  # SimDrive: the Explanada de España's wave mosaic
+    # SimDrive: paved pedestrian areas / squares (Explanada) and concrete port quays
+    "plaza": ("plaza", "SideWalk"),
+    "quay": ("quay", "Terrain"),
     "curb": ("curb", "SideWalk"),
     # side walls of the raised plates (sidewalk / island / median / verge / grass): concrete
     # like the curbs, so a plate edge without a curb reads as a riser, not as paving on end.
@@ -66,15 +73,27 @@ KIND_MATERIAL: dict[str, tuple[str, str]] = {
     "marking_white": ("marking_white", "RoadLine"),
     "marking_yellow": ("marking_yellow", "RoadLine"),
     "building": ("building", "Building"),
-    "groundplane": ("ground", "Terrain"),
+    "groundplane": ("paved", "Terrain"),  # SimDrive: the gaps between blocks were lawn
     # invisible collision wall around the ground slab (the baker hides the actor in game)
     "boundary": ("ground", "Static"),
+    # the sea (twinmodel.sea): water surface (no collision), seabed under it, ground beyond
+    # the map, pier decks and beaches
+    "water": ("water", "Water"),
+    "seabed": ("seabed", "Water"),
+    "farland": ("ground", "Terrain"),
+    "pier": ("sidewalk", "SideWalk"),
+    "beach": ("beach", "Terrain"),
 }
 # glTF base colours (preview only; the baker swaps in CARLA materials)
 _BASE_COLORS = dict(MATERIALS)
 _BASE_COLORS["building"] = (0.72, 0.66, 0.58)
 _BASE_COLORS["riser"] = MATERIALS.get("curb", (0.6, 0.6, 0.6))
 _BASE_COLORS["groundplane"] = (0.45, 0.50, 0.40)
+_BASE_COLORS["farland"] = (0.45, 0.50, 0.40)
+_BASE_COLORS["water"] = (0.10, 0.30, 0.45)
+_BASE_COLORS["seabed"] = (0.55, 0.50, 0.40)
+_BASE_COLORS["pier"] = MATERIALS.get("sidewalk", (0.6, 0.6, 0.6))
+_BASE_COLORS["beach"] = (0.85, 0.75, 0.55)
 
 ZEBRA_STRIPE = 0.5   # m, stripe width along the crossing
 ZEBRA_GAP = 0.5      # m
@@ -85,7 +104,7 @@ ZEBRA_MIN_LEN = 2.0  # m, crossings shorter than this get no stripes
 # "free" edges and relied on the curb strips for the road side; every edge the curb lines
 # missed (7.5 % of the shared road/sidewalk boundary on Eixample) showed the void underneath
 # as a black slot, and the plates read as floating planes.
-SKIRT_KINDS = frozenset({"sidewalk", "island", "median", "verge", "ground"})
+SKIRT_KINDS = frozenset({"sidewalk", "island", "median", "verge", "ground", "plaza", "lawn", "promenade"})
 PLATE_WALL_INSET = 0.02  # m, the wall sits this far inside the plate edge so the curb strips (on
                          # the exact boundary, 15 cm tall) stay in front of it instead of z-fighting
 # curb / riser UVs follow CARLA's curb material (MI_CurbDirty01 -> T_CurbDirty01_d, Scale 1):
@@ -101,7 +120,8 @@ CURB_TEX_BAND_M = 0.153    # m of face height the band spans (below that: the bo
 BUILDING_SINK = 0.3  # m, walls start this far below the lowest datum sample so no gap shows
 GROUND_PLANE_DROP = 0.35  # m below the datum: closes the block courtyards without z-fighting
 SKIRT_DROP = GROUND_PLANE_DROP + 0.15  # m below the datum: the skirt ends under the ground slab
-GROUND_PLANE_GRID = 20.0  # m subdivision so the slab follows the datum
+GROUND_PLANE_GRID = 10.0  # m subdivision so the slab follows the datum
+GROUND_PLANE_SAMPLE = 2.5  # m raster on which the slab's "never above the datum" floor is taken
 GROUND_PLANE_MARGIN = 50.0  # m of apron around the outermost surface: an actor that leaves the
                             # road at the map edge lands on terrain, not in the void
 BOUNDARY_WALL_HEIGHT = 6.0  # m, invisible collision wall on the apron's perimeter
@@ -296,6 +316,34 @@ def _tile_index(x: float, y: float, tile_m: float) -> tuple[int, int]:
     return (int(math.floor(x / tile_m)), int(math.floor(y / tile_m)))
 
 
+def _floor_below(zfun, bounds, cell: float, step: float = GROUND_PLANE_SAMPLE):
+    """Height function for the ground slab that never rises above ``zfun`` (the datum): each
+    vertex takes the lowest datum within reach of every triangle it belongs to (cell diagonal
+    plus one raster step), so a flat triangle -- never higher than its highest vertex -- stays
+    under the road everywhere, not only at its corners. With the datum sampled only at the
+    vertices, a dip between them let the slab (Terrain) poke up to ~15 cm through the road:
+    the in-game scan of AlicanteXL (12/7/2026) found 79 such points in its first 11 tiles."""
+    from scipy.ndimage import minimum_filter
+    minx, miny, maxx, maxy = bounds
+    xs = np.arange(minx - step, maxx + 2 * step, step)
+    ys = np.arange(miny - step, maxy + 2 * step, step)
+    gx, gy = np.meshgrid(xs, ys)
+    grid = np.empty(gx.shape, dtype=np.float64)
+    for r0 in range(0, gx.shape[0], 256):  # in row blocks: XL is ~4 M samples
+        sl = slice(r0, r0 + 256)
+        grid[sl] = np.asarray(zfun(gx[sl].ravel(), gy[sl].ravel()), dtype=np.float64).reshape(gx[sl].shape)
+    reach = int(math.ceil((cell * math.sqrt(2.0) + step) / step))
+    low = minimum_filter(grid, size=2 * reach + 1, mode="nearest")
+
+    def z(x, y):
+        x = np.asarray(x, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        i = np.clip(np.rint((y - ys[0]) / step).astype(int), 0, len(ys) - 1)
+        j = np.clip(np.rint((x - xs[0]) / step).astype(int), 0, len(xs) - 1)
+        return np.minimum(low[i, j], np.asarray(zfun(x, y), dtype=np.float64))
+    return z
+
+
 def _tiles_of(geom: BaseGeometry, tile_m: float) -> Iterable[tuple[tuple[int, int], BaseGeometry]]:
     """Split a polygonal geometry by the tile grid: yields ``((i, j), piece)``."""
     if tile_m <= 0 or geom.is_empty:
@@ -462,6 +510,68 @@ def plate_wall_rings(geom: BaseGeometry, inset: float = PLATE_WALL_INSET) -> lis
     raised plate, inset by ``inset`` so the wall hides behind the curb strips on the road side."""
     g = geom.buffer(-inset, join_style="mitre", mitre_limit=2.0) if inset > 0 else geom
     return _boundary_lines(g)
+
+
+STEP_RISE_M = 0.17   # SimDrive: riser height of a flight without step_count=*
+STEP_MIN_RUN_M = 0.25
+
+
+def _add_stairs(mb_tread: MeshBuilder, mb_wall: MeshBuilder, model: TwinModel, srf) -> int:
+    """Steps of an OSM ``highway=steps`` surface (SimDrive): flat treads from the low end to the
+    high end of its centre line (heights from ``model.sample_z`` at both ends, i.e. the street
+    or ground it meets), a riser facing downhill at every step and closed side walls. Under
+    30 cm of rise it is a paved path draped on the ground. Returns the number of steps."""
+    from shapely import wkt as _wkt
+    from shapely.ops import substring
+    from .mesh import triangulate_polygon
+    line = _wkt.loads(srf.tags["line_wkt"])
+    width = float(srf.tags.get("width") or 2.5)
+    band = srf.geometry
+    ends = np.array([line.coords[0][:2], line.coords[-1][:2]])
+    z_ends = np.asarray(model.sample_z(ends[:, 0], ends[:, 1]), dtype=np.float64)
+    if z_ends[1] < z_ends[0]:
+        line = LineString(list(line.coords)[::-1])
+        z_ends = z_ends[::-1]
+    z0, z1 = float(z_ends[0]), float(z_ends[1])
+    rise = z1 - z0
+    L = line.length
+    if rise < 0.3 or L < 0.5:
+        _add_surface(mb_tread, model, band, 0.0, "stairs", True, srf.tags.get("layer"))
+        return 0
+    n = int(srf.tags.get("step_count") or 0) or int(round(rise / STEP_RISE_M))
+    n = max(1, min(n, int(L / STEP_MIN_RUN_M)))
+    dz = rise / n
+    z_prev = z0
+    for i in range(n):
+        sa, sb = i * L / n, (i + 1) * L / n
+        seg = substring(line, sa, sb)
+        if seg.length < 1e-3:
+            continue
+        tread = seg.buffer(width / 2.0, cap_style="flat", join_style="mitre").intersection(band)
+        z_top = z0 + (i + 1) * dz
+        for poly in _polygons(tread):
+            verts, faces = triangulate_polygon(poly)
+            if len(faces):
+                base = mb_tread.add_vertices(np.column_stack([verts, np.full(len(verts), z_top)]))
+                mb_tread.add_faces("stairs", faces, base)
+        # riser at the start of this tread, facing downhill
+        p = np.asarray(line.interpolate(sa).coords[0][:2])
+        q = np.asarray(line.interpolate(min(sa + 0.05, L)).coords[0][:2])
+        d = q - p
+        if np.hypot(*d) > 1e-6:
+            d = d / np.hypot(*d)
+            e = np.array([d[1], -d[0]])
+            riser = LineString([p - e * width / 2.0, p + e * width / 2.0])
+            _add_wall_ring(mb_wall, riser, np.full(2, z_top), np.full(2, z_prev), outward_right=True)
+        # side walls of the tread, down below the low end
+        for side, outward_right in ((-1.0, True), (1.0, False)):
+            edge = seg.offset_curve(side * width / 2.0, join_style="mitre")
+            for part in getattr(edge, "geoms", [edge]):
+                if part.geom_type == "LineString" and part.length > 1e-3:
+                    k = len(part.coords)
+                    _add_wall_ring(mb_wall, part, np.full(k, z_top), np.full(k, z0 - 0.5), outward_right=outward_right)
+        z_prev = z_top
+    return n
 
 
 def _add_plate_walls(mb_of, model: TwinModel, geom: BaseGeometry, z_top_offset: float,
@@ -745,7 +855,7 @@ def _profile_building_rules() -> tuple[float, int]:
 
 def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
               xodr_path: Optional[Path | str] = None, tile_m: float = 250.0,
-              buildings: bool = True) -> dict:
+              buildings: bool = True, sea: Optional[dict] = None) -> dict:
     """Write ``<out_dir>/meshes/*.glb`` and ``<out_dir>/manifest.json``; returns the manifest."""
     out_dir = Path(out_dir)
     mesh_dir = out_dir / "meshes"
@@ -770,6 +880,7 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
     plates_union = unary_union([s.geometry for s in model.surfaces if s.kind in SKIRT_KINDS])
     cover_union = unary_union([s.geometry for s in model.surfaces])
     overlays: list[tuple] = []   # (surface, polygon) crossings drawn on the road mesh
+    n_steps_total = 0             # SimDrive: steps built for OSM stairs
     n_cross_overlay = n_cross_base = 0
     for s in model.surfaces:
         kind = s.kind if s.kind in KIND_MATERIAL else "drivable"
@@ -783,6 +894,11 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
                     n_cross_base += 1
                     for tile, piece in _tiles_of(poly, tile_m):
                         _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide, layer)
+            continue
+        if s.kind == "stairs" and s.tags.get("line_wkt"):
+            c = s.geometry.centroid
+            tile = _tile_index(c.x, c.y, tile_m)
+            n_steps_total += _add_stairs(mb(layer, "stairs", tile), mb(layer, "riser", tile), model, s)
             continue
         for tile, piece in _tiles_of(s.geometry, tile_m):
             _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide, layer)
@@ -850,13 +966,34 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
     if minx is not None:
         slab = box(minx - GROUND_PLANE_MARGIN, miny - GROUND_PLANE_MARGIN,
                    maxx + GROUND_PLANE_MARGIN, maxy + GROUND_PLANE_MARGIN)
-        for tile, piece in _tiles_of(slab, tile_m):
+        land, slab_z = slab, model.sample_z
+        if sea is not None and not sea["sea"].is_empty:
+            # coastal twin: water + seabed where the sea is, quay walls, land around the map
+            from ..sea import add_sea_meshes
+            land, slab_z = add_sea_meshes(mb, model, sea, slab, tile_m, GROUND_PLANE_DROP,
+                                          GROUND_PLANE_GRID, _add_wall_ring, _tiles_of,
+                                          _grid_split, triangulate_polygon, _polygons)
+        # under the lowest road of any level at or below the ground: a tunnel's approach ramp sinks
+        # into an open cut, and a slab that follows only the ground datum lay across it (Terrain and
+        # a "roof" under 2.2 m on the port tunnel of AlicanteXL, 12/7/2026). Where there is no tunnel
+        # the sunken layers' datum is the ground's, so nothing else moves; over the covered part the
+        # surfaces of the street above are the roof.
+        sunk = sorted({int(s.tags.get("layer") or 0) for s in model.surfaces if int(s.tags.get("layer") or 0) < 0})
+        if sunk:
+            def _lowest(x, y, _base=slab_z, _layers=tuple(sunk)):
+                z = np.asarray(_base(x, y), dtype=np.float64)
+                for lay in _layers:
+                    z = np.minimum(z, np.asarray(model.sample_z(x, y, layer=lay), dtype=np.float64))
+                return z
+            slab_z = _lowest
+        slab_z = _floor_below(slab_z, land.bounds, GROUND_PLANE_GRID)
+        for tile, piece in _tiles_of(land, tile_m):
             b = mb(0, "groundplane", tile)
             for poly in _grid_split(piece, GROUND_PLANE_GRID):
                 verts, faces = triangulate_polygon(poly)
                 if len(faces) == 0:
                     continue
-                zz = np.asarray(model.sample_z(verts[:, 0], verts[:, 1]), dtype=np.float64)
+                zz = np.asarray(slab_z(verts[:, 0], verts[:, 1]), dtype=np.float64)
                 base0 = b.add_vertices(np.column_stack([verts, zz - GROUND_PLANE_DROP]))
                 b.add_faces("groundplane", faces, base0)
         # boundary wall: CW ring so the right-hand normal points inward (faces the map)

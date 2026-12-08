@@ -27,6 +27,7 @@ Traffic lights additionally carry what a rig selector needs:
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -121,11 +122,21 @@ def main(xodr_path: str, out_path: str, kinds=(TL_TYPE, PED_TYPE), crossing_m: f
         loc = lm.transform.location
         placements[lm.id] = placer.place(lm.id, Point(loc.x, -loc.y))
     unresolved = {k: v for k, v in placements.items() if v["status"] != "ok"}
-    if unresolved:
+    if unresolved and os.environ.get("TWIN_STRICT_POLES"):
         raise ValueError("Unsafe pole placement; no output written: " + json.dumps(unresolved))
+    if unresolved:
+        # A handful of signals in a large real map can have no safe pole site (a yield sign
+        # at a kerbless plaza corner, say). Skip those few and list them beside the output
+        # instead of leaving the whole map without signals. TWIN_STRICT_POLES=1 restores the
+        # all-or-nothing behaviour.
+        print("xodr_signals: skipping %d signal(s) with no safe pole site: %s"
+              % (len(unresolved), ", ".join(sorted(unresolved))), file=sys.stderr)
+        Path(out_path).with_suffix(".skipped.json").write_text(json.dumps(unresolved, indent=1))
     out = []
     for lm in cmap.get_all_landmarks():
         if kinds and lm.type not in kinds:
+            continue
+        if rig_anchors.get(lm.id, lm.id) in unresolved:
             continue
         t = lm.transform
         rec = {"id": lm.id, "type": lm.type, "subtype": lm.sub_type, "name": lm.name,

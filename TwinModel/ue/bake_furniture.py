@@ -61,21 +61,36 @@ def main():
     # abort and preserve the previous saved region.
     groups=defaultdict(list)
     for point in points: groups[point['group_id']].append(point)
+    expected={'rest':{'bench','bin'},'bus_shelter':{'bus_shelter','bus_glass'},
+              'bus_stop':{'bus_pole','bus_panel'},'banner':{'banner_pole','banner'}}
+    for group,members in groups.items():
+        kind=members[0].get('group_kind','rest')
+        if len(members)!=2 or {m['kind'] for m in members}!=expected.get(kind) or any(m.get('group_kind','rest')!=kind for m in members):
+            raise ValueError('Incomplete furniture group: '+group)
+    # Ground validation in batches (SimDrive): one import per group, each carrying the whole plan,
+    # took hours on the larger maps. The importer stops at the first unsupported point and names
+    # it ("<group>/<kind>"), so a failing batch drops that group and is retried.
     rejected={};accepted=[]
+    probe_plan={k:v for k,v in plan.items() if k!='review'}  # the importer only reads the points
+    names=list(groups)
     with tempfile.TemporaryDirectory(prefix='twin-furniture-') as temp:
         probe=Path(temp)/'probe.json'
-        for group,members in groups.items():
-            expected={'rest':{'bench','bin'},'bus_shelter':{'bus_shelter','bus_glass'},
-                      'bus_stop':{'bus_pole','bus_panel'},'banner':{'banner_pole','banner'}}
-            kind=members[0].get('group_kind','rest')
-            if len(members)!=2 or {m['kind'] for m in members}!=expected.get(kind) or any(m.get('group_kind','rest')!=kind for m in members):
-                raise ValueError('Incomplete furniture group: '+group)
-            probe.write_text(json.dumps({**plan,'points':members}))
-            actor.set_editor_property('plan_file',unreal.FilePath(str(probe)))
-            if actor.import_plan(): accepted.extend(members)
-            elif actor.status.startswith(('Uneven furniture support:', 'Unsupported furniture footprint:')):
-                rejected[group]=actor.status
-            else: raise RuntimeError(actor.status)
+        for start in range(0,len(names),64):
+            batch=names[start:start+64]
+            while batch:
+                probe.write_text(json.dumps({**probe_plan,'points':[m for g in batch for m in groups[g]]}))
+                actor.set_editor_property('plan_file',unreal.FilePath(str(probe)))
+                if actor.import_plan():
+                    for g in batch: accepted.extend(groups[g])
+                    break
+                st=str(actor.status)
+                if not st.startswith(('Uneven furniture support:','Unsupported furniture footprint:')):
+                    raise RuntimeError(st)
+                bad=st.split(': ',1)[1].split(' ')[0].rsplit('/',1)[0]
+                if bad not in batch: raise RuntimeError('Cannot attribute ground failure: '+st)
+                rejected[bad]=st
+                batch.remove(bad)
+            print('furniture ground check: %d/%d groups, %d rejected'%(min(start+64,len(names)),len(names),len(rejected)),flush=True)
     if points and not accepted: raise RuntimeError('No groups passed ground validation; previous region retained')
     validated={**plan,'points':accepted,'ground_rejections':rejected,
                'source_plan_sha256':hashlib.sha256(Path(args.plan).read_bytes()).hexdigest()}

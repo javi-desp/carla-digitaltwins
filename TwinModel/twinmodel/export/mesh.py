@@ -40,6 +40,11 @@ MATERIALS: dict[str, tuple[float, float, float]] = {
     "median": (0.52, 0.58, 0.48),
     "verge": (0.36, 0.52, 0.27),   # planting strip: grass
     "parking": (0.30, 0.30, 0.31),
+    "plaza": (0.70, 0.66, 0.58),   # SimDrive: paved pedestrian areas / squares
+    "quay": (0.58, 0.58, 0.56),    # SimDrive: concrete port land
+    "lawn": (0.40, 0.55, 0.30),
+    "stairs": (0.72, 0.70, 0.66),  # SimDrive: OSM highway=steps
+    "promenade": (0.80, 0.70, 0.62),  # SimDrive: the Explanada's mosaic    # SimDrive: ground fill that is green in the photo
     "curb": (0.50, 0.50, 0.50),
     "marking_white": (0.95, 0.95, 0.95),
     "marking_yellow": (0.95, 0.80, 0.15),
@@ -222,11 +227,69 @@ def _z(model: TwinModel, xy: np.ndarray, z_offset: float,
     return np.asarray(z, dtype=np.float64) + z_offset
 
 
+SURFACE_MAX_ERR_M = 0.05   # a flat triangle may stray this far from the datum before its cell is split
+SURFACE_MIN_CELL_M = 1.25  # ... down to cells of this size
+
+
+def _adaptive_cells(model: TwinModel, polys: list[Polygon], cell: float, layer: Optional[int],
+                    max_err: float = SURFACE_MAX_ERR_M, min_cell: float = SURFACE_MIN_CELL_M):
+    """Triangulated cells whose flat triangles follow the datum within ``max_err``: a grid cell
+    whose triangles stray further (checked at their centroids and edge midpoints) is split into
+    four and retried, down to ``min_cell``. The datum is sampled only at the vertices, so on a
+    25 % street the 5 m cells' triangles left the lane 1.35 m under the datum (AlicanteXL, Carrer
+    de la Vila Vella, 12/7/2026); flat ground keeps its 5 m cells. -> [(verts, faces, z)]."""
+    out = []
+    todo = [(p, cell) for p in polys]
+    while todo:
+        tris = []  # (index in todo, verts, faces)
+        for k, (p, size) in enumerate(todo):
+            verts, faces = triangulate_polygon(p)
+            if len(faces):
+                tris.append((k, verts, faces))
+        if not tris:
+            break
+        # one datum call for all vertices and all probes of this round
+        V = np.concatenate([t[1] for t in tris])
+        probes, owner = [], []
+        for j, (k, verts, faces) in enumerate(tris):
+            a, b, c = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+            pr = np.concatenate([(a + b + c) / 3.0, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0])
+            probes.append(pr)
+            owner.append(np.full(len(pr), j))
+        Q = np.concatenate(probes)
+        Z = np.asarray(model.sample_z(np.concatenate([V[:, 0], Q[:, 0]]),
+                                      np.concatenate([V[:, 1], Q[:, 1]]), layer=layer), dtype=np.float64)
+        zv, zq = Z[:len(V)], Z[len(V):]
+        nxt = []
+        iv = iq = 0
+        for j, (k, verts, faces) in enumerate(tris):
+            z = zv[iv:iv + len(verts)]
+            iv += len(verts)
+            nf = len(faces)
+            q = zq[iq:iq + 4 * nf]
+            iq += 4 * nf
+            za, zb, zc = z[faces[:, 0]], z[faces[:, 1]], z[faces[:, 2]]
+            flat = np.concatenate([(za + zb + zc) / 3.0, (za + zb) / 2.0, (zb + zc) / 2.0, (zc + za) / 2.0])
+            p, size = todo[k]
+            if size / 2.0 >= min_cell and float(np.max(np.abs(q - flat))) > max_err:
+                nxt.extend((pp, size / 2.0) for pp in _grid_split(p, size / 2.0))
+            else:
+                out.append((verts, faces, z))
+        todo = nxt
+    return out
+
+
 def _add_surface(w: _ObjWriter, model: TwinModel, geom: BaseGeometry, z_offset: float,
                  group: str, subdivide: bool, layer: Optional[int] = None) -> int:
-    polys = _grid_split(geom, profiles.get().elevation.mesh_grid_m) if subdivide else _polygons(geom)
     n = 0
-    for poly in polys:
+    if subdivide:
+        cell = profiles.get().elevation.mesh_grid_m
+        for verts, faces, z in _adaptive_cells(model, _grid_split(geom, cell), cell, layer):
+            base = w.add_vertices(np.column_stack([verts, z + z_offset]))
+            w.add_faces(group, faces, base)
+            n += len(faces)
+        return n
+    for poly in _polygons(geom):
         verts, faces = triangulate_polygon(poly)
         if len(faces) == 0:
             continue
@@ -357,6 +420,11 @@ PREVIEW_COLORS = {
     "median": "#8fa382",
     "verge": "#5f8a48",
     "parking": "#55555a",
+    "plaza": "#c8b89a",
+    "quay": "#9a9a95",
+    "lawn": "#6f9a50",
+    "stairs": "#e0d6c4",
+    "promenade": "#d9a08a",
     "tunnel_ceiling": "#7a6f8a",
     "tunnel_wall": "#4a4455",
 }
@@ -419,7 +487,7 @@ def export_preview_png(model: TwinModel, path_png: Path | str, ortho: np.ndarray
         for p in _polygons(b.footprint):
             patch(p, facecolor="#d8b49a", edgecolor="#8a5a3c", lw=0.5, alpha=0.6, zorder=1)
     order = {"ground": 1.5, "drivable": 2, "parking": 2.5, "island": 3, "median": 3, "verge": 3,
-             "sidewalk": 3, "crossing": 4}
+             "sidewalk": 3, "crossing": 4, "plaza": 1.6, "quay": 1.6, "lawn": 1.6, "stairs": 3.5, "promenade": 1.6}
     for s in model.surfaces:
         under = (s.tags.get("layer") or 0) < 0   # a tunnel: drawn translucent under everything
         for p in _polygons(s.geometry):

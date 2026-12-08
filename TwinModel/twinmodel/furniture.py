@@ -13,6 +13,7 @@ from pathlib import Path
 from shapely.geometry import Point, box, mapping, shape
 from shapely.affinity import affine_transform
 from shapely.ops import unary_union, linemerge
+from shapely.strtree import STRtree
 from .vegetation import stable_seed
 from .furniture_assemblies import ASSEMBLIES, validate_anchors, anchor_pose
 
@@ -50,6 +51,29 @@ def polygons(g):
     return [p for part in getattr(g,'geoms',()) for p in polygons(part)]
 
 
+class _Index:
+    """Polygons with a spatial index; new ones can be added (rebuilt in batches). Lets the planner
+    test each candidate against nearby geometry only, instead of map-wide unions (quadratic on
+    large maps: every accepted group used to re-union and re-buffer the whole pedestrian network)."""
+    def __init__(self,geoms=()):
+        self.items=[p for g in geoms for p in polygons(g)];self.pending=[];self._build()
+    def _build(self):
+        self.items+=self.pending;self.pending=[]
+        self.tree=STRtree(self.items) if self.items else None
+    def add(self,g):
+        self.pending.extend(polygons(g))
+        if len(self.pending)>256: self._build()
+    def near(self,g):
+        out=[self.items[i] for i in self.tree.query(g)] if self.tree is not None else []
+        minx,miny,maxx,maxy=g.bounds
+        return out+[p for p in self.pending if not (p.bounds[0]>maxx or p.bounds[2]<minx or p.bounds[1]>maxy or p.bounds[3]<miny)]
+    def union(self,g):
+        return unary_union(self.near(g))
+
+
+ROUTE_WINDOW_M=25.0  # pedestrian-network check around each group (local, conservative)
+
+
 def placed(local,x,y,angle):
     a=math.radians(angle);cs,sn=math.cos(a),math.sin(a)
     # Mesh local +Y is reflected into ENU before rotation; output yaw=-angle.
@@ -74,8 +98,12 @@ def plan(model,config=None,poles=(),vegetation=None,other_plans=()):
             obstacles.extend(shape(g['occupied']) for g in other['review'] if g['status']=='accepted' and g['layer']==layer)
         occupied=unary_union(obstacles+[buildings,exclusions])
         route=walk.union(cross).difference(occupied).buffer(-c['pedestrian_width_m']/2)
+        sidewalks=[s for s in ss if s.kind=='sidewalk']
         layers[layer]=dict(surfaces=ss,walk=walk,road=road,cross=cross,occupied=occupied,blocked=occupied,route=route,
-                           curbs=[cb.geometry for cb in model.curbs if int(cb.layer or 0)==layer and cb.high_side_kind=='sidewalk'])
+                           curbs=[cb.geometry for cb in model.curbs if int(cb.layer or 0)==layer and cb.high_side_kind=='sidewalk'],
+                           walk_ix=_Index([walk]),road_ix=_Index([road]),cross_ix=_Index([cross]),
+                           occ_ix=_Index([occupied]),blk_ix=_Index([occupied]),grid={},
+                           side=sidewalks,side_tree=STRtree([s.geometry for s in sidewalks]) if sidewalks else None)
     # Merge curb fragments and canonicalize direction before stationing.
     candidates=[]
     for layer,g in layers.items():
@@ -108,7 +136,15 @@ def plan(model,config=None,poles=(),vegetation=None,other_plans=()):
                 'fit_displacement_m':Point(x,y).distance(Point(anchor['position']))}))
     if len(candidates)>c['max_candidates']: raise ValueError('Furniture candidate budget exceeded')
     completed_anchors=set()
-    for key,x,y,angle,layer,anchor in sorted(candidates,key=lambda p:(p[5] is None,stable_seed(c['seed'],p[0]),p[0])):
+    cell=c['group_spacing_m']
+    def too_close(g,x,y):
+        cx,cy=int(math.floor(x/cell)),int(math.floor(y/cell))
+        return any(Point(x,y).distance(p)<cell for i in (-1,0,1) for j in (-1,0,1) for p in g['grid'].get((cx+i,cy+j),()))
+    total=len(candidates);t0=__import__('time').time()
+    print(f'furniture: {total} candidates',flush=True)
+    for n,(key,x,y,angle,layer,anchor) in enumerate(sorted(candidates,key=lambda p:(p[5] is None,stable_seed(c['seed'],p[0]),p[0]))):
+        if n%2000==0 and n:
+            print(f'furniture: {n}/{total} candidates, {len(accepted)} groups, {__import__("time").time()-t0:.0f} s',flush=True)
         if key in completed_anchors: continue
         g=layers.get(layer);override=c['overrides'].get(key,{})
         original=[x,y];x,y=override.get('position',[x,y]);angle=-override.get('yaw',-angle)
@@ -126,7 +162,9 @@ def plan(model,config=None,poles=(),vegetation=None,other_plans=()):
             footprint=placed(box(lo[0],lo[1],hi[0],hi[1]),mx,my,member_angle)
             access=placed(box(lo[0]-.1,lo[1]-.1,hi[0]+.1,hi[1]+spec['access_depth_m']),mx,my,member_angle)
             physical.append(footprint);functional.append(access)
-            surface=next((s for s in g['surfaces'] if s.kind=='sidewalk' and s.geometry.covers(Point(mx,my))),None)
+            pt=Point(mx,my)
+            surface=next((g['side'][i] for i in (g['side_tree'].query(pt) if g['side_tree'] is not None else [])
+                          if g['side'][i].geometry.covers(pt)),None)
             z=float(model.sample_z(mx,my,layer=layer))+(surface.z_offset if surface else 0)
             members.append(dict(id=key+'/'+kind,group_id=key,group_kind=group_kind,source=anchor['source'] if anchor else 'inferred',kind=kind,mesh=spec['path'],
                 x=mx,y=-my,z=z+dz,scale=1,yaw=-member_angle,seed=stable_seed(c['seed'],key+'/'+kind),layer=layer,
@@ -135,17 +173,23 @@ def plan(model,config=None,poles=(),vegetation=None,other_plans=()):
         reason=None
         if anchor and anchor.get('pose_error'): reason=anchor['pose_error']
         elif override.get('disabled'): reason='disabled_by_user'
-        elif not g['walk'].covers(envelope): reason='sidewalk_or_access_width'
-        elif footprint.distance(g['road'])<c['curb_clearance_m']-.001: reason='road_clearance'
-        elif not g['cross'].is_empty and envelope.distance(g['cross'])<c['crossing_clearance_m']: reason='crossing_access'
-        elif envelope.intersects(g['occupied']): reason='existing_obstacle_or_access'
-        elif not anchor and any(l==layer and Point(x,y).distance(p)<c['group_spacing_m'] for p,l in accepted): reason='group_spacing'
+        elif not anchor and too_close(g,x,y): reason='group_spacing'  # cheapest test first
+        elif not g['walk_ix'].union(envelope).covers(envelope): reason='sidewalk_or_access_width'
+        elif any(footprint.distance(q)<c['curb_clearance_m']-.001 for q in g['road_ix'].near(footprint.buffer(c['curb_clearance_m']))): reason='road_clearance'
+        elif any(envelope.distance(q)<c['crossing_clearance_m'] for q in g['cross_ix'].near(envelope.buffer(c['crossing_clearance_m']))): reason='crossing_access'
+        elif any(q.intersects(envelope) for q in g['occ_ix'].near(envelope)): reason='existing_obstacle_or_access'
         if reason is None:
             # Keep every pre-existing clearance component connected and nonempty.
             # Crossing approach envelopes are protected separately above.
             route_obstacle=footprint if group_kind in ('bus_shelter','bus_stop') else envelope
-            new_route=g['walk'].union(g['cross']).difference(g['blocked'].union(route_obstacle)).buffer(-c['pedestrian_width_m']/2)
-            for component in polygons(g['route']):
+            # local window: a component that a group splits inside the window is rejected even if it
+            # reconnects far away (conservative), which keeps the test independent of map size
+            win=box(*envelope.buffer(ROUTE_WINDOW_M).bounds)
+            space=unary_union(g['walk_ix'].near(win)+g['cross_ix'].near(win)).intersection(win)
+            blocked=g['blk_ix'].union(win)
+            route=space.difference(blocked).buffer(-c['pedestrian_width_m']/2)
+            new_route=space.difference(blocked.union(route_obstacle)).buffer(-c['pedestrian_width_m']/2)
+            for component in polygons(route):
                 if component.area<.01 or component.distance(envelope)>c['pedestrian_width_m']/2+.001: continue
                 remaining=component.intersection(new_route)
                 pieces=[p for p in polygons(remaining) if p.area>.01]
@@ -174,7 +218,9 @@ def plan(model,config=None,poles=(),vegetation=None,other_plans=()):
         review.append(rec)
         if reason is None:
             if anchor: completed_anchors.add(key)
-            points.extend(members);accepted.append((Point(x,y),layer));g['occupied']=g['occupied'].union(envelope);g['blocked']=g['blocked'].union(route_obstacle);g['route']=new_route
+            points.extend(members);accepted.append((Point(x,y),layer))
+            g['occ_ix'].add(envelope);g['blk_ix'].add(route_obstacle)
+            g['grid'].setdefault((int(math.floor(x/cell)),int(math.floor(y/cell))),[]).append(Point(x,y))
     return dict(schema=SCHEMA,coordinate_system='carla-metres',config=c,points=points,review=review,
         catalog=CATALOG,summary=dict(groups=len(accepted),accepted=len(points),rejected=len(review)-len(accepted),
         groups_by_kind=dict(Counter(r['kind'] for r in review if r['status']=='accepted')),

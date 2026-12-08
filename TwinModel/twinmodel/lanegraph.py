@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 import numpy as np
+import shapely
 from shapely.geometry import LineString, MultiLineString, MultiPoint, Point, Polygon, MultiPolygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union, polygonize, substring
@@ -152,6 +153,42 @@ def _hermite(p0, h0, p1, h1, step: Optional[float] = None) -> list[tuple[float, 
     pts = ((2 * u ** 3 - 3 * u ** 2 + 1) * p0 + (u ** 3 - 2 * u ** 2 + u) * m0
            + (-2 * u ** 3 + 3 * u ** 2) * p1 + (u ** 3 - u ** 2) * m1)
     return _resample([tuple(p) for p in pts], step)
+
+
+def _fit_circle(pts) -> tuple[tuple[float, float], float]:
+    """Least-squares circle through 2D points: ((cx, cy), r)."""
+    p = np.asarray(pts, float)
+    A = np.column_stack([2 * p[:, 0], 2 * p[:, 1], np.ones(len(p))])
+    b = (p ** 2).sum(axis=1)
+    cx, cy, c = np.linalg.lstsq(A, b, rcond=None)[0]
+    return (float(cx), float(cy)), float(math.sqrt(max(c + cx * cx + cy * cy, 1e-6)))
+
+
+def _ring_connection(p0, h0, p1, h1, centre, radius: float, ccw: bool,
+                     step: Optional[float] = None) -> Optional[list[tuple[float, float]]]:
+    """Connection through a roundabout that one junction holds whole: around the ring (in its
+    direction of circulation) instead of a straight hermite across the central island. A short
+    hermite joins the entry lane to the ring arc and the arc to the exit lane. None when the exit
+    is right after the entry (the plain hermite is already on the ring there)."""
+    if step is None:
+        step = profiles.get().geometry.connect_sample_m
+    cx, cy = centre
+    a0 = math.atan2(p0[1] - cy, p0[0] - cx)
+    a1 = math.atan2(p1[1] - cy, p1[0] - cx)
+    sgn = 1.0 if ccw else -1.0
+    sweep = (sgn * (a1 - a0)) % (2 * math.pi)
+    if sweep < 0.6:  # neighbouring exit: no island in between
+        return None
+    margin = min(0.35, 0.2 * sweep)
+    s0, s1 = a0 + sgn * margin, a1 - sgn * margin
+    span = (sgn * (s1 - s0)) % (2 * math.pi)
+    n = max(4, int(span * radius / step))
+    arc = [(cx + radius * math.cos(s0 + sgn * span * i / n), cy + radius * math.sin(s0 + sgn * span * i / n))
+           for i in range(n + 1)]
+    tangent = lambda a: a + sgn * math.pi / 2
+    head = _hermite(p0, h0, arc[0], tangent(s0), step)
+    tail = _hermite(arc[-1], tangent(s1), p1, h1, step)
+    return _resample(head + arc[1:-1] + tail, step)
 
 
 def _resample(coords: list[tuple[float, float]], step: float) -> list[tuple[float, float]]:
@@ -1265,6 +1302,101 @@ def _cluster_service_nodes(uf: "_UnionFind", chains: list["_Chain"], intersectio
 
 # --------------------------------------------------------------------------- the builder
 
+LANE_KEYS = ("lanes", "lanes:forward", "lanes:backward")
+
+
+def infer_missing_lanes(osm: OsmData, drivable_classes) -> int:
+    """Fill the lane count of drivable ways that OSM leaves untagged from their neighbours.
+
+    City streets are often split into many ways (one per block, bus stop, restriction) and only
+    some carry ``lanes``: an untagged block of a 3-lane avenue would otherwise fall back to the
+    class default (1 lane for a oneway). An untagged way inherits ``lanes`` /
+    ``lanes:forward`` / ``lanes:backward`` from a way of the same street - same name, highway
+    class and oneway status - that shares one of its end nodes; this propagates along a run of
+    untagged blocks. Inferred ways get ``lanes:inferred=continuity``. Returns how many ways
+    were filled."""
+    def key(w):
+        t = w.tags
+        return (t.get("name"), t.get("highway"), t.get("oneway") in ("yes", "true", "1", "-1"))
+
+    streets = [w for w in osm.ways
+               if w.tags.get("highway") in drivable_classes and w.tags.get("name") and len(w.nodes) >= 2]
+    by_end: dict[tuple, list] = defaultdict(list)
+    for w in streets:
+        for n in (w.nodes[0], w.nodes[-1]):
+            by_end[(key(w), n)].append(w)
+    filled = 0
+    changed = True
+    while changed:
+        changed = False
+        for w in streets:
+            if any(k in w.tags for k in LANE_KEYS):
+                continue
+            donors = [o for n in (w.nodes[0], w.nodes[-1]) for o in by_end[(key(w), n)]
+                      if o is not w and any(k in o.tags for k in LANE_KEYS)
+                      and o.tags.get("lanes:inferred") is None]
+            if not donors:
+                donors = [o for n in (w.nodes[0], w.nodes[-1]) for o in by_end[(key(w), n)]
+                          if o is not w and any(k in o.tags for k in LANE_KEYS)]
+            if not donors:
+                continue
+            # the most common lane set among the neighbours (ties: the larger count)
+            counts: dict[tuple, int] = defaultdict(int)
+            for o in donors:
+                counts[tuple(o.tags.get(k) for k in LANE_KEYS)] += 1
+            best = max(counts, key=lambda c: (counts[c], parse_levels(c[0]) or 0))
+            for k, v in zip(LANE_KEYS, best):
+                if v is not None:
+                    w.tags[k] = v
+            w.tags["lanes:inferred"] = "continuity"
+            filled += 1
+            changed = True
+        if not changed:
+            changed = _infer_twin_carriageways(osm, streets, key)
+            filled += changed
+    return filled
+
+
+def _infer_twin_carriageways(osm: OsmData, streets, key) -> int:
+    """Second rule of ``infer_missing_lanes``: an untagged oneway carriageway of a dual
+    carriageway (a boulevard with a central median, e.g. Federico Soto) whose own blocks carry no
+    lane count copies ``lanes`` from the parallel oneway of the same street, the other direction,
+    within 40 m. Marks ``lanes:inferred=twin_carriageway``."""
+    def geom(w):
+        pts = [(osm.nodes[n].lon, osm.nodes[n].lat) for n in w.nodes if n in osm.nodes]
+        if len(pts) < 2:
+            return None
+        k = 111320.0 * math.cos(math.radians(pts[0][1]))
+        xy = [(lo * k, la * 111320.0) for lo, la in pts]
+        (x0, y0), (x1, y1) = xy[0], xy[-1]
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1.0:
+            return None
+        return LineString(xy), ((x1 - x0) / L, (y1 - y0) / L)
+    oneways = [w for w in streets if key(w)[2]]
+    g = {w.id: geom(w) for w in oneways}
+    filled = 0
+    for w in oneways:
+        if any(k in w.tags for k in LANE_KEYS) or g[w.id] is None:
+            continue
+        line, d = g[w.id]
+        best = None
+        for o in oneways:
+            if o is w or "lanes" not in o.tags or g[o.id] is None or key(o) != key(w):
+                continue
+            ol, od = g[o.id]
+            if abs(d[0] * od[0] + d[1] * od[1]) < 0.85:  # not parallel
+                continue
+            dist = line.centroid.distance(ol)
+            if dist < 40.0 and (best is None or dist < best[0]):
+                best = (dist, o)
+        if best:
+            w.tags["lanes"] = best[1].tags["lanes"]
+            w.tags["lanes:inferred"] = "twin_carriageway"
+            filled += 1
+    return filled
+
+
 def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, float, float],
                     name: str = "twin",
                     end_shifts: Optional[dict[tuple[int, int], float]] = None) -> TwinModel:
@@ -1283,6 +1415,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
                       bbox_wgs84=tuple(bbox))
     meta: dict[str, Any] = {"source": "osm", "profile": P.name, "lanegraph": {}}
     stats = meta["lanegraph"]
+    stats["lanes_inferred_from_neighbours"] = infer_missing_lanes(osm, P.lane.drivable_classes)
 
     # 0. buildings first: they delimit the street space (widths, chamfer trims, plazas)
     model.buildings = _buildings(osm, frame)
@@ -1575,6 +1708,9 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     service_nodes = _service_nodes(intersection, minor_nodes, street_degree, service_degree)
     stats["service_junction_nodes"] = len(service_nodes)
 
+    roundabout_nodes = {n for w in osm.ways if w.tags.get("junction") in ("roundabout", "circular")
+                        for n in w.nodes}
+
     def chain_limit(ch: _Chain, a: int, b: int) -> float:
         """Cluster radius for the chain ``ch`` between intersection nodes ``a`` and ``b``."""
         # a chain of grade-separated (freeway) ways links two gores, not two halves of one
@@ -1591,10 +1727,40 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
                  else P.junction.cluster_m)
         if dual_nodes and (a in dual_nodes or b in dual_nodes):
             limit = min(limit, P.junction.dual_carriageway_cluster_m)
+        # A roundabout's ring links its entries: at cluster_m (30 m in eu_dense) every entry of a
+        # city roundabout merges into one junction whose connecting roads cut straight across the
+        # central island and the ring disappears. Keep the ring as roads between per-entry
+        # junctions; only entries closer than roundabout_cluster_m (a mini-roundabout) merge.
+        # The same holds for the short approach chains around the ring: an entry node never
+        # merges with a crossing up the approach street, or the cluster grows back over the ring.
+        if (all(s.way.tags.get("junction") in ("roundabout", "circular") for s in ch.segments)
+                or a in roundabout_nodes or b in roundabout_nodes):
+            limit = min(limit, getattr(P.junction, "roundabout_cluster_m", 4.0))
         return limit
 
+    # Clustering is transitive: on an avenue whose side streets are each < cluster_m apart, the
+    # union chains crossing after crossing into one junction 100-500 m long (Alicante: Alfons el
+    # Savi, Estació, the seafront), which paves the whole avenue as junction, without lane lines.
+    # A merge that would make a cluster wider than junction.max_cluster_diameter_m is refused;
+    # chains are merged shortest first, so the tightest pairs of nodes stay together.
+    max_diam = getattr(P.junction, "max_cluster_diameter_m", 45.0)
+    members: dict[int, list[int]] = {}
+
+    def union_capped(a: int, b: int) -> bool:
+        ra, rb = uf.find(a), uf.find(b)
+        if ra == rb:
+            return True
+        ma, mb = members.get(ra, [ra]), members.get(rb, [rb])
+        if max_diam > 0 and any(math.dist(node_xy[p], node_xy[q]) > max_diam
+                                for p in ma for q in mb):
+            return False
+        uf.union(a, b)
+        members[uf.find(a)] = ma + mb
+        return True
+
     n_dual_suppressed = 0
-    for ch in chains:
+    n_diam_refused = 0
+    for ch in sorted(chains, key=lambda c: _polyline_length(c.xy)):
         nodes = ch.nodes
         a, b = nodes[0], nodes[-1]
         if a in service_nodes or b in service_nodes:
@@ -1615,12 +1781,14 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
             limit = chain_limit(ch, a, b)
             if (_polyline_length(ch.xy) < limit
                     and math.dist(node_xy[a], node_xy[b]) < limit):
-                uf.union(a, b)
+                if not union_capped(a, b):
+                    n_diam_refused += 1
             elif (limit < P.junction.cluster_m
                   and _polyline_length(ch.xy) < P.junction.cluster_m
                   and math.dist(node_xy[a], node_xy[b]) < P.junction.cluster_m):
                 n_dual_suppressed += 1
     stats["dual_merges_suppressed"] = n_dual_suppressed
+    stats["cluster_merges_refused_diameter"] = n_diam_refused
     if service_nodes:
         stats["service_merges_suppressed"] = _cluster_service_nodes(
             uf, chains, intersection, service_nodes, minor_nodes, node_xy, chain_limit,
@@ -1783,6 +1951,10 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     def cut_interval(line2d: LineString, cut: BaseGeometry, keep_end: str
                      ) -> Optional[tuple[float, float]]:
         """s-interval of ``line2d`` outside ``cut``: the piece attached to ``keep_end``."""
+        if not line2d.is_simple and line2d.length > getattr(P.junction, "max_cluster_diameter_m", 45.0) + 15.0:
+            # only long self-crossing roads: the short ones (ring pieces of a roundabout) merge
+            # their junctions as before, which the reviewed maps were tuned on
+            return _cut_interval_walk(line2d, cut, keep_end)
         rest = line2d.difference(cut)
         if rest.is_empty:
             return None
@@ -1798,6 +1970,34 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
         s0 = line2d.project(Point(best.coords[0]))
         s1 = line2d.project(Point(best.coords[-1]))
         return (min(s0, s1), max(s0, s1))
+
+    def _cut_interval_walk(line2d: LineString, cut: BaseGeometry, keep_end: str,
+                           step: float = 0.25) -> Optional[tuple[float, float]]:
+        """``cut_interval`` for a line that crosses itself (a ramp spiralling round a hill, the
+        Ronda del Castell in Alicante): ``difference`` nodes such a line at its own crossing, so
+        the "piece attached to keep_end" stopped at the crossing and the rest of the road counted
+        as swallowed, which merged the junctions at its two ends across the whole hill. Walking
+        the line in s instead follows it through the crossing."""
+        L = line2d.length
+        n = max(2, int(math.ceil(L / step)) + 1)
+        ss = np.linspace(0.0, L, n)
+        pts = [line2d.interpolate(float(v)) for v in ss]
+        inside = shapely.contains_xy(cut, np.array([p.x for p in pts]), np.array([p.y for p in pts]))
+        if inside.all():
+            return None
+        runs, i = [], 0
+        while i < n:  # maximal runs of samples outside the cut
+            if inside[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < n and not inside[j + 1]:
+                j += 1
+            runs.append((float(ss[i]), float(ss[j])))
+            i = j + 1
+        anchored = [rr for rr in runs if (rr[1] >= L - 1e-6 if keep_end == "end" else rr[0] <= 1e-6)]
+        best = anchored[0] if anchored else max(runs, key=lambda rr: rr[1] - rr[0])
+        return best if best[1] - best[0] > 1e-6 else None
 
     n_chamfer = [0]
 
@@ -1912,6 +2112,8 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
                     merges.append((cs, ce))
                 continue
             if cs is not None and ce is not None and cs is not ce:
+                log.info("%s (%.1f m, ways %s) is swallowed by the trims of %s and %s",
+                         r.id, _line2d(r.reference_line).length, r.osm_way_ids, cs.id, ce.id)
                 merges.append((cs, ce))  # the junctions overlap: merge them and redo
                 continue
             dropped.append(r)
@@ -2137,9 +2339,32 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     #     Street" dead ends). The overlap between them is the median, which 7d/_apply_median owns.
     n_band_cuts = [0]
 
+    def oneway(r: Road) -> bool:
+        drive = [l.id for l in r.lanes if l.type == "driving"]
+        return bool(drive) and (all(i < 0 for i in drive) or all(i > 0 for i in drive))
+
+    def side_by_side(a: Road, b: Road) -> bool:
+        """The two lines run (anti)parallel next to each other, not one after the other."""
+        la, lb = _line2d(a.reference_line), _line2d(b.reference_line)
+        (ax0, ay0), (ax1, ay1) = la.coords[0], la.coords[-1]
+        (bx0, by0), (bx1, by1) = lb.coords[0], lb.coords[-1]
+        na, nb = math.hypot(ax1 - ax0, ay1 - ay0), math.hypot(bx1 - bx0, by1 - by0)
+        if na < 1e-6 or nb < 1e-6:
+            return False
+        cos = ((ax1 - ax0) * (bx1 - bx0) + (ay1 - ay0) * (by1 - by0)) / (na * nb)
+        if abs(cos) < 0.9:
+            return False
+        short, long_ = (la, lb) if na < nb else (lb, la)
+        return long_.distance(short.interpolate(0.5, normalized=True)) < 40.0
+
     def same_arterial(a: Road, b: Road) -> bool:
         key = a.tags.get("dual_carriageway")
-        return bool(key) and b.tags.get("dual_carriageway") == key
+        if key and b.tags.get("dual_carriageway") == key:
+            return True
+        # divided avenues that the dual-carriageway detection misses (Alicante: Estació, Alfons el
+        # Savi, the seafront) - two oneway carriageways of one named street, side by side
+        return (bool(a.name) and a.name == b.name and oneway(a) and oneway(b)
+                and side_by_side(a, b))
 
     def band_overlap_pass() -> list[tuple[_Cluster, _Cluster]]:
         """Shorten arms whose full band covers a neighbour's carriageway. Returns the junction
@@ -2177,6 +2402,14 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
                     else:
                         lo, hi = 0.0, max(P.geometry.min_road_length, s_cut - P.junction.trim_margin_m)
                     other = road_end_cluster[r.id]["end" if end == "start" else "start"]
+                    stub_m = P.junction.sliver_m or 5.0  # eu_dense sets sliver_m = 0
+                    if hi - lo < stub_m and other is None and line2d.length >= stub_m:
+                        # the far end is a plain OSM way split, not a junction: cutting would leave
+                        # a stub that 7b absorbs, and the junction's connections then stretch over
+                        # the whole block (110-500 m "junctions" along Alicante's avenues)
+                        log.warning("%s: %s would be cut to a %.1f m stub; keeping the band overlap",
+                                    c.id, r.id, hi - lo)
+                        continue
                     if (hi - lo < P.junction.sliver_m and other is not None and other is not c):
                         # Cutting would leave a sliver between two junctions — a road too short
                         # to carry a lane link, which the traffic manager routes into and then
@@ -2276,10 +2509,26 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     # every pass since the clustering loop (7b's re-cuts, the band-overlap cuts, the sliver
     # merges themselves) can shorten an arm; sweep once more so no road between two junctions
     # is left below sliver_m (validate.junction_slivers)
-    if P.junction.sliver_m > 0:
+    # A roundabout ring piece is swept even when the profile disables sliver merging (eu_dense):
+    # 3-4 m of ring between an exit and the next entry carries no usable lane link (the traffic
+    # manager routes into it and drops the vehicle), and the exit + entry pair is one junction.
+    ring_way_ids = {w.id for w in osm.ways if w.tags.get("junction") in ("roundabout", "circular")}
+
+    def sliver_limit(r: Road) -> float:
+        if r.osm_way_ids and all(w in ring_way_ids for w in r.osm_way_ids):
+            return max(P.junction.sliver_m, 5.0)
+        # likewise a < 5 m leftover between two neighbouring junctions (centres within
+        # cluster_m) - never two junctions a block apart, which would pave the block
+        ca, cb = road_end_cluster[r.id]["start"], road_end_cluster[r.id]["end"]
+        if (ca is not None and cb is not None and ca is not cb
+                and ca.hull.centroid.distance(cb.hull.centroid) <= P.junction.cluster_m):
+            return max(P.junction.sliver_m, 5.0)
+        return P.junction.sliver_m
+
+    if True:
         for _round in range(3):
             left = [r for r in roads
-                    if r.length < P.junction.sliver_m
+                    if r.length < sliver_limit(r)
                     and road_end_cluster[r.id]["start"] is not None
                     and road_end_cluster[r.id]["end"] is not None
                     and road_end_cluster[r.id]["start"] is not road_end_cluster[r.id]["end"]]
@@ -2554,11 +2803,34 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     n_parallel_dropped = 0
     n_lane_fallbacks = 0
     n_dead_arms_rescued = 0
+    n_through_buildings = 0
     n_dead_departures_rescued = 0
     n_arms_pulled_back = 0
     n_funnel_dead_ends = 0
     plain_roads = list(roads)
+    rways_at: dict[int, list] = defaultdict(list)
+    for w in osm.ways:
+        if w.tags.get("junction") in ("roundabout", "circular"):
+            for n in w.nodes:
+                rways_at[n].append(w)
+    n_ring_junctions = 0
     for c in clusters:
+        # a whole small roundabout inside one junction: route its connections around the ring
+        ring = None
+        ring_nodes = [n for n in c.node_ids if n in rways_at]
+        if len(ring_nodes) >= 3:
+            rws = {w.id: w for n in ring_nodes for w in rways_at[n]}.values()
+            pts = [node_xy[n] for w in rws for n in w.nodes if n in node_xy]
+            if len(pts) >= 4:
+                centre, radius = _fit_circle(pts)
+                # circulation from the OSM way direction (signed area around the centre)
+                turn = 0.0
+                for w in rws:
+                    xy = [node_xy[n] for n in w.nodes if n in node_xy]
+                    for (x0, y0), (x1, y1) in zip(xy, xy[1:]):
+                        turn += (x0 - centre[0]) * (y1 - centre[1]) - (y0 - centre[1]) * (x1 - centre[0])
+                ring = (centre, radius, turn > 0)
+                n_ring_junctions += 1
         approaches: list[_Approach] = []
         for r in plain_roads:
             for end in ("start", "end"):
@@ -2607,7 +2879,11 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
             m += 1
             p0 = inc.lane_inner_edge(in_lane)
             p1 = out.lane_inner_edge(out_lane)
-            coords = _hermite(p0, inc.heading, p1, out.heading)
+            coords = None
+            if ring is not None:
+                coords = _ring_connection(p0, inc.heading, p1, out.heading, *ring)
+            if coords is None:
+                coords = _hermite(p0, inc.heading, p1, out.heading)
             if _polyline_length(coords) < P.geometry.min_road_length:
                 coords = [p0, p1] if math.dist(p0, p1) >= P.geometry.min_road_length else coords
                 if _polyline_length(coords) < P.geometry.min_road_length:
@@ -2668,6 +2944,18 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
 
         legal_by_inc: dict[int, list[tuple[_Approach, str, bool]]] = {}
         rules_by_inc: dict[int, list] = {}
+        # a movement whose path runs through buildings is not a movement: two junctions merged
+        # into one (their link shorter than the trims) got connections from every arm to every
+        # arm, and the ones between arms on opposite sides of a block cut across it (AlicanteXL
+        # j1514: 3 connecting roads 54-68 m long, 21-24 m inside buildings, 12/7/2026)
+        bld_tree = _building_index(model.buildings)
+
+        def through_buildings(inc: _Approach, out: _Approach) -> float:
+            if bld_tree is None or ring is not None:
+                return 0.0
+            path = LineString(_hermite(inc.group_centre(), inc.heading, out.group_centre(), out.heading))
+            return sum(path.intersection(model.buildings[i].footprint).length
+                       for i in bld_tree.query(path, predicate="intersects"))
         for inc in (() if c.kind == "gore" else incoming):
             rules = []
             for rule in _rules_for(restrictions, inc, c):
@@ -2689,6 +2977,10 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
                 allowed, forced = _apply_rules(rules, out.road)
                 if not allowed:
                     n_restricted += 1
+                    continue
+                if not forced and through_buildings(inc, out) > P.junction.max_inside_buildings_m:
+                    n_through_buildings += 1
+                    log.info("%s: %s -> %s would run through buildings; dropped", c.id, inc.road.id, out.road.id)
                     continue
                 legal.append((out, turn, forced))
             # several through departures (a lateral beside the main carriageway): only the
@@ -2786,13 +3078,26 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
             for inc, in_lane, out, out_lane, turn in _gore_movements(incoming, outgoing):
                 make_connection(inc, out, turn, in_lane, out_lane)
         n_conn_total += len(junction.connections)
+        if ring is not None:
+            # central island: inside the innermost connecting lane, so surfaces leaves it unpaved
+            (cx, cy), _r, _ccw = ring
+            inner = []
+            for r in roads:
+                if r.junction_id == c.id:
+                    hw = max((l.width for l in r.lanes if l.type == "driving"), default=3.0) / 2
+                    d = min(math.hypot(x - cx, y - cy) for x, y, *_ in r.reference_line.coords)
+                    inner.append(d - hw)
+            if inner and min(inner) > 3.0:
+                junction.tags["ring_island"] = [cx, cy, round(min(inner) - 0.3, 2)]
         junctions.append(junction)
+    stats["ring_junctions"] = n_ring_junctions
     stats["connections"] = n_conn_total
     stats["restricted_pairs"] = n_restricted
     stats["restrictions_unresolved"] = n_rules_unresolved
     stats["parallel_throughs_dropped"] = n_parallel_dropped
     stats["lane_link_fallbacks"] = n_lane_fallbacks
     stats["dead_arms_rescued"] = n_dead_arms_rescued
+    stats["movements_through_buildings_dropped"] = n_through_buildings
     stats["dead_departures_rescued"] = n_dead_departures_rescued
     stats["arms_pulled_back"] = n_arms_pulled_back
     stats["oneway_funnel_dead_ends"] = n_funnel_dead_ends
@@ -2808,6 +3113,15 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     model.objects = _objects(osm, frame)
     meta["parking_lots_wkt"] = _parking_lots(osm, frame)
     stats["parking_lots"] = len(meta["parking_lots_wkt"])
+    meta["stairs"] = _stairs(osm, frame)
+    stats["stairs"] = len(meta["stairs"])
+    meta["plaza_areas_wkt"] = _parking_lots(osm, frame, _is_plaza)
+    meta["quay_areas_wkt"] = _parking_lots(osm, frame, _is_quay)
+    meta["promenade_areas_wkt"] = _parking_lots(osm, frame, _is_promenade)
+    meta["park_areas_wkt"] = _parking_lots(osm, frame, _is_park)
+    stats["plaza_areas"] = len(meta["plaza_areas_wkt"])
+    stats["park_areas"] = len(meta["park_areas_wkt"])
+    stats["quay_areas"] = len(meta["quay_areas_wkt"])
 
     stats.update({
         "roads": sum(1 for r in roads if r.junction_id is None),
@@ -2908,6 +3222,18 @@ def _resolve_to(rule: _Restriction, c: _Cluster, outgoing: list[_Approach],
             if road_end_node[o.road.id][o.contact] in nodes and o.road.name == wname:
                 out.add(o.road.id)
     return out
+
+
+_BUILDING_INDEX: list = [None, None]  # [buildings list, STRtree of their footprints]
+
+
+def _building_index(buildings):
+    """STRtree over the building footprints (cached per buildings list), or None without buildings."""
+    if not buildings:
+        return None
+    if _BUILDING_INDEX[0] is not buildings:
+        _BUILDING_INDEX[:] = [buildings, shapely.STRtree([b.footprint for b in buildings])]
+    return _BUILDING_INDEX[1]
 
 
 def _connection_room(inc: _Approach, out: _Approach) -> float:
@@ -4188,12 +4514,73 @@ def _objects(osm: OsmData, frame: LocalFrame) -> list[PointObject]:
 _PARKING_EXCLUDED = ("underground", "multi-storey", "rooftop")
 
 
-def _parking_lots(osm: OsmData, frame: LocalFrame) -> list[str]:
+def _is_plaza(tags: dict[str, str]) -> bool:
+    """Pedestrian areas and squares (SimDrive): paved, not lawn (Explanada de España)."""
+    return ((tags.get("highway") == "pedestrian" and (tags.get("area") == "yes" or tags.get("type") == "multipolygon"))
+            or tags.get("place") == "square" or tags.get("area:highway") == "pedestrian")
+
+
+PROMENADE_NAMES = ("esplanada", "explanada")  # SimDrive: the wave-mosaic promenade of Alicante
+
+
+def _is_promenade(tags: dict[str, str]) -> bool:
+    """A pedestrian area with its own pavement pattern (the Explanada de España's mosaic)."""
+    name = (tags.get("name", "") + " " + tags.get("official_name", "")).lower()
+    return _is_plaza(tags) and any(n in name for n in PROMENADE_NAMES)
+
+
+def _is_park(tags: dict[str, str]) -> bool:
+    """Parks, gardens and grass (SimDrive): lawn the trees of OSM stand on, also beyond the
+    reach of the street ground fill (the middle of a park)."""
+    return tags.get("leisure") in ("park", "garden") or tags.get("landuse") in ("grass", "village_green")
+
+
+def _is_quay(tags: dict[str, str]) -> bool:
+    """Port land (SimDrive): concrete quays, not roads or lawn."""
+    return tags.get("landuse") in ("port", "harbour") or tags.get("man_made") == "quay"
+
+
+STAIRS_WIDTH_M = 2.5          # SimDrive: a flight of steps without width=* (a footway's)
+STAIRS_STREET_WIDTH_M = 4.0   # a named stair street of the old town (Carrer de l'Institut...)
+
+
+def _stairs(osm: OsmData, frame: LocalFrame) -> list[dict]:
+    """Every ``highway=steps`` way (SimDrive): centre line (WKT, model space), width and the
+    tagged step count; ``twinmodel.export.ue`` builds the steps between the DEM heights of its
+    two ends (they were ignored: the slope read as a ramp of ground fill or as nothing)."""
+    out = []
+    for w in osm.ways:
+        if w.tags.get("highway") != "steps" or len(w.nodes) < 2:
+            continue
+        coords = osm.way_coords(w)
+        if len(coords) < 2:
+            continue
+        lons, lats = zip(*coords)
+        x, y = frame.to_local(np.array(lons), np.array(lats))
+        line = LineString(list(zip(np.atleast_1d(x).tolist(), np.atleast_1d(y).tolist())))
+        if line.length < 1.0:
+            continue
+        try:
+            width = float(str(w.tags.get("width", "")).replace(",", ".").split()[0])
+        except (ValueError, IndexError):
+            width = STAIRS_STREET_WIDTH_M if w.tags.get("name") else STAIRS_WIDTH_M
+        try:
+            steps = int(w.tags.get("step_count", ""))
+        except ValueError:
+            steps = None
+        out.append({"id": f"steps_{w.id}", "wkt": line.wkt, "width": max(1.0, min(width, 12.0)),
+                    "step_count": steps, "incline": w.tags.get("incline"), "name": w.tags.get("name", "")})
+    return out
+
+
+def _parking_lots(osm: OsmData, frame: LocalFrame, wanted=None) -> list[str]:
     """WKT (model space) of the surface parking lots: closed ways and multipolygon relations
     tagged ``amenity=parking`` whose ``parking=*`` is ``surface`` or absent (underground,
-    multi-storey and rooftop lots are not ground surfaces)."""
-    def wanted(tags: dict[str, str]) -> bool:
-        return tags.get("amenity") == "parking" and tags.get("parking", "surface") not in _PARKING_EXCLUDED
+    multi-storey and rooftop lots are not ground surfaces). With ``wanted`` (a tag predicate),
+    the areas it accepts instead (plazas, port land)."""
+    if wanted is None:
+        def wanted(tags: dict[str, str]) -> bool:
+            return tags.get("amenity") == "parking" and tags.get("parking", "surface") not in _PARKING_EXCLUDED
 
     out: list[str] = []
     member_ways: set[int] = set()

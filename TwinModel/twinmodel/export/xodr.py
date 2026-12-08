@@ -858,7 +858,7 @@ def export_xodr(model: TwinModel, path: Optional[Path | str] = None) -> str:
 
     text = etree.tostring(root, pretty_print=True, xml_declaration=True, encoding="UTF-8").decode()
     if path is not None:
-        Path(path).write_text(text)
+        Path(path).write_text(text, encoding="utf-8")  # the XML declaration says UTF-8
         log.info("wrote %s (%d roads, %d junctions, %d signals)", path, len(model.roads),
                  len(model.junctions), len(model.signals))
     return text

@@ -104,7 +104,12 @@ def _fetch_tile(session, tile_url: str, zoom: int, x: int, y: int, path: Path) -
     if path.exists():
         return path.read_bytes()
     url = tile_url.format(z=zoom, x=x, y=y)
-    r = session.get(url, headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT)
+    import time
+    for attempt in range(6):  # tile servers answer 5xx transiently under load
+        r = session.get(url, headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT)
+        if r.status_code < 500 or attempt == 5:
+            break
+        time.sleep(3 * (attempt + 1))
     r.raise_for_status()
     ctype = r.headers.get("content-type", "")
     if not ctype.startswith("image/"):

@@ -527,3 +527,27 @@ def test_sidewalk_top_sits_a_curb_height_above_the_road_edge(tmp_path):
     # crossings stay at road level (vehicles must not beach): their z offset is millimetres
     cross = [s for s in m.surfaces if s.kind == "crossing"]
     assert all(s.z_offset <= 0.01 for s in cross)
+
+
+def test_ground_slab_never_rises_above_a_dip_between_its_vertices():
+    # AlicanteXL (12/7/2026): the slab sampled the datum only at its 20 m vertices, so in a dip the
+    # flat triangle between them poked up to ~15 cm through the road (Terrain in the lane)
+    import numpy as np
+    from twinmodel.export.ue import _floor_below
+
+    def datum(x, y):  # a 1 m deep, 8 m wide dip in a flat road
+        x = np.asarray(x, dtype=float)
+        return 10.0 - 1.0 * np.exp(-((x - 15.0) / 4.0) ** 2) + 0 * np.asarray(y, dtype=float)
+
+    cell = 10.0
+    zf = _floor_below(datum, (0.0, 0.0, 40.0, 40.0), cell)
+    xs = np.linspace(0, 40, 401)
+    ys = np.full_like(xs, 5.0)
+    # slab = linear interpolation between the cell corners, as the triangulation does
+    x0 = np.floor(xs / cell) * cell
+    t = (xs - x0) / cell
+    slab = (1 - t) * zf(x0, ys) + t * zf(x0 + cell, ys)
+    assert np.all(slab <= datum(xs, ys) + 1e-9)
+    # and the old scheme (datum at the vertices) would have poked through
+    old = (1 - t) * datum(x0, ys) + t * datum(x0 + cell, ys)
+    assert np.any(old > datum(xs, ys) + 0.2)

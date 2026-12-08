@@ -39,6 +39,8 @@ from shapely.strtree import STRtree
 from . import profiles
 from .model import Elevation, Road, TwinModel, road_osm_layer
 
+TIE_BLEND = 0.2  # blend the z of nearly tied roads (normalised-distance gap scale); 0 = winner takes all
+
 log = logging.getLogger("twinmodel.datum")
 
 SEGMENT_M = 1.0
@@ -76,7 +78,7 @@ class RoadDatum:
                  max_dist: Optional[float] = None, segment: float = SEGMENT_M,
                  reach_pad: float = REACH_PAD_M, k: int = K_NEIGHBOURS,
                  cross_slope: float = 0.0, cross_slope_cap: float = 10.0,
-                 layer_fallback: float = LAYER_FALLBACK_M):
+                 layer_fallback: float = LAYER_FALLBACK_M, tie_blend: float = TIE_BLEND):
         """``max_dist`` defaults to the active profile's ``elevation.datum_max_dist_m``."""
         if max_dist is None:
             max_dist = profiles.get().elevation.datum_max_dist_m
@@ -87,9 +89,10 @@ class RoadDatum:
         self.cross_slope = float(cross_slope)
         self.cross_slope_cap = float(cross_slope_cap)
         self.layer_fallback = float(layer_fallback)
+        self.tie_blend = float(tie_blend)
         self._layer_trees: dict[int, tuple[Optional[cKDTree], np.ndarray]] = {}
         self._surface_tree: Optional[tuple[Optional[cKDTree], np.ndarray]] = None
-        lines, covers, s_arrays, z_arrays, wl, wr = [], [], [], [], [], []
+        lines, covers, s_arrays, z_arrays, wl, wr, cwl, cwr = [], [], [], [], [], [], [], []
         pts, zs, rid = [], [], []
         road_layers: list[int] = []
         for r in roads:
@@ -112,6 +115,8 @@ class RoadDatum:
             z_arrays.append(c[:, 2])
             wl.append(l + self.reach_pad)
             wr.append(rr + self.reach_pad)
+            cwl.append(float(r.width_left()))   # carriageway only (no sidewalk): the tie blend
+            cwr.append(float(r.width_right()))
             road_layers.append(road_osm_layer(r))
             dense = _densify(c[:, :3], segment)
             pts.append(dense[:, :2])
@@ -130,6 +135,7 @@ class RoadDatum:
         self.cover_tree = STRtree(covers)
         self.s_arrays, self.z_arrays = s_arrays, z_arrays
         self.wl, self.wr = np.asarray(wl), np.asarray(wr)
+        self.cwl, self.cwr = np.asarray(cwl), np.asarray(cwr)
         self.xy = np.concatenate(pts)
         self.zs = np.concatenate(zs)
         self.rid = np.concatenate(rid)
@@ -241,6 +247,27 @@ class RoadDatum:
             win = order[first]
             z_out[pi[win]] = z[win]
             d_out[pi[win]] = dist[win]
+            if self.tie_blend > 0 and len(pi) > len(win):
+                # near a tie between two roads (the boundary between a junction and an arm, or two
+                # junction planes on a slope) blend their z instead of jumping from one to the
+                # other: weight exp(-(nd - nd_best) / tie_blend) among the candidates within 3
+                # tie_blend of the best. A point on its own road's lane keeps that road's z (the
+                # other is far behind); the step where the winner changes becomes a ramp.
+                best = np.full(n, np.inf)
+                np.minimum.at(best, pi, nd)
+                gap = nd - best[pi]
+                # only roads whose own cross-section holds the point (nd <= 1) take part: a lane
+                # inside one road keeps that road's z exactly, whatever passes beside it
+                carriage = np.where(left, self.cwl[ri], self.cwr[ri])
+                own = dist <= carriage + 0.01  # on that road's carriageway (not its sidewalk)
+                near = (gap < 3.0 * self.tie_blend) & (own | (gap == 0.0))
+                w = np.where(near, np.exp(-gap / self.tie_blend), 0.0)
+                num = np.zeros(n)
+                den = np.zeros(n)
+                np.add.at(num, pi, w * z)
+                np.add.at(den, pi, w)
+                has = den > 0
+                z_out[has] = num[has] / den[has]
         miss = np.isnan(z_out)
         if miss.any() and layer is not None:
             # just past the end of a deck (its surface polygon reaches a little further than the
@@ -314,14 +341,33 @@ def _with_z(line: LineString, z: np.ndarray) -> LineString:
     return LineString(np.column_stack([xy, np.asarray(z, dtype=np.float64)]))
 
 
-def _fit_plane(P: np.ndarray) -> np.ndarray:
-    """Least-squares z = a x + b y + c through points (n, 3); minimum-norm gradient when the
-    points are collinear / a single point (lstsq handles the rank deficiency)."""
-    A = np.column_stack([P[:, 0] - P[:, 0].mean(), P[:, 1] - P[:, 1].mean(), np.ones(len(P))])
-    coef, *_ = np.linalg.lstsq(A, P[:, 2], rcond=None)
-    a, b = coef[0], coef[1]
-    c = coef[2] - a * P[:, 0].mean() - b * P[:, 1].mean()
-    return np.array([a, b, c])
+PLANE_MIN_SPREAD_M = 1.0  # contacts spread less than this across a direction: no slope along it
+CONN_CORE_MARGIN_M = 5.0  # a connecting road is on its junction's plane up to the contacts' radius + this
+CONN_CORE_BLEND_M = 15.0  # ... and back on its own (terrain) profile this much further out
+
+
+def _fit_plane(P: np.ndarray, min_spread: float = PLANE_MIN_SPREAD_M) -> np.ndarray:
+    """Least-squares z = a x + b y + c through points (n, 3), fitted along the principal axes of
+    their xy: an axis along which the points spread less than ``min_spread`` (rms) gets no slope.
+    Three contacts almost in a line (a junction where a side street meets a straight road) made
+    the cross slope blow up from centimetres of z noise: 93 m/m at j1618 of AlicanteXL, the
+    connecting roads 92 m off the road surface. Single point / collinear -> flat across."""
+    m = P[:, :2].mean(axis=0)
+    xy = P[:, :2] - m
+    zc = P[:, 2].mean()
+    if len(P) < 2:
+        return np.array([0.0, 0.0, zc])
+    _, sv, vt = np.linalg.svd(xy, full_matrices=False)
+    keep = sv / np.sqrt(len(P)) >= min_spread
+    g = np.zeros(2)
+    if keep.any():
+        U = xy @ vt[keep].T  # coordinates along the kept principal axes
+        A = np.column_stack([U, np.ones(len(P))])
+        coef, *_ = np.linalg.lstsq(A, P[:, 2], rcond=None)
+        g = vt[keep].T @ coef[:-1]
+        zc = coef[-1]
+    a, b = float(g[0]), float(g[1])
+    return np.array([a, b, zc - a * m[0] - b * m[1]])
 
 
 def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
@@ -350,12 +396,16 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
         if r.predecessor is not None and r.predecessor.element == "junction":
             contacts.setdefault(r.predecessor.id, []).append((r.id, False, c[0]))
     planes: dict[str, np.ndarray] = {}
+    cores: dict[str, tuple[float, float, float]] = {}  # jid -> (cx, cy, radius of the contacts)
     adjustments: list[float] = []
     deltas: dict[str, list[float]] = {}  # road id -> [start delta, end delta]
     for jid, items in contacts.items():
         P = np.array([xyz for _, _, xyz in items])
         plane = _fit_plane(P)
         planes[jid] = plane
+        cxy = P[:, :2].mean(axis=0)
+        ground = all(road_osm_layer(roads[rid]) == 0 for rid, _, _ in items)
+        cores[jid] = (float(cxy[0]), float(cxy[1]), float(np.hypot(*(P[:, :2] - cxy).T).max()), ground)
         target = plane[0] * P[:, 0] + plane[1] * P[:, 1] + plane[2]
         for (rid, at_end, xyz), zt in zip(items, target):
             dz = float(zt - xyz[2])
@@ -383,6 +433,7 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
     # 13 m from the arm's reference line sits at the reference z, not at the plane z of its
     # own xy; blend that lateral-offset delta out over the first/last conn_blend_m
     n_conn = 0
+    n_far = 0
     conn_blend_m = min(blend_m, conn_blend_m)
     for r in model.roads:
         if r.junction_id is None or r.junction_id not in planes:
@@ -390,6 +441,19 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
         a, b, cc = planes[r.junction_id]
         c = np.asarray(r.reference_line.coords, dtype=np.float64)
         z = a * c[:, 0] + b * c[:, 1] + cc
+        # the plane holds around the junction (its contacts' radius + a margin); a connecting road
+        # that swings far from it (AlicanteXL j679c1: 151 m round a roundabout on a slope) goes back
+        # to the terrain there -- on the plane it ran 3 m under the ring and the datum jumped 3 m
+        # where the two met
+        cx, cy, rad, ground = cores[r.junction_id]
+        dist = np.hypot(c[:, 0] - cx, c[:, 1] - cy)
+        core = rad + CONN_CORE_MARGIN_M
+        if ground and model.elevation is not None and len(c) >= 2 and float(dist.max()) > core:
+            from .cli import road_profile_from_dem  # local: cli imports this module
+            zd, _ = road_profile_from_dem(r, model.elevation)
+            w = np.clip((dist - core) / CONN_CORE_BLEND_M, 0.0, 1.0)
+            z = (1.0 - w) * z + w * np.asarray(zd, dtype=np.float64)
+            n_far += 1
         seg = np.hypot(*np.diff(c[:, :2], axis=0).T)
         s = np.concatenate([[0.0], np.cumsum(seg)])
         L = float(s[-1]) if len(s) else 0.0
@@ -416,6 +480,7 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
     adj = np.abs(np.asarray(adjustments)) if adjustments else np.zeros(1)
     stats = {
         "junctions": len(planes), "contacts": len(adjustments), "connecting_roads": n_conn,
+        "connecting_roads_back_on_terrain": n_far,
         "blend_m": blend_m,
         "contact_adjust_max_m": float(adj.max()),
         "contact_adjust_rms_m": float(np.sqrt((adj ** 2).mean())),

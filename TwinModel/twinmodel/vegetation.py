@@ -1,8 +1,10 @@
 """Deterministic, reviewable vegetation plans from final baked TwinModel surfaces.
 
 Geometry/config zones use local ENU metres. Output transforms use CARLA metres.
-Source tree coordinates are never snapped. All placements, including manual
-positions, go through the same exclusion tests. PCG consumes only accepted points.
+Source tree coordinates are kept as ``original_position``; SimDrive: an OSM tree a
+little off its pavement is moved up to ``osm_nudge_m`` (default 2 m) to the nearest
+spot where it fits. All placements, including manual positions, go through the same
+exclusion tests. PCG consumes only accepted points.
 """
 from __future__ import annotations
 
@@ -12,6 +14,8 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
+
+import shapely
 
 from shapely.geometry import LineString, Point, Polygon, box, mapping, shape
 from shapely.ops import nearest_points, unary_union
@@ -82,10 +86,22 @@ def configuration(overrides=None):
     return c
 
 
+def species_preset(tags, c):
+    """Preset for an OSM tree from its species / genus / taxon / leaf_type tags through
+    ``species_presets`` (case-insensitive substring keys, first match wins); None if no rule."""
+    rules = c.get('species_presets') or {}
+    text = ' '.join(str(tags.get(k, '')) for k in ('species', 'genus', 'taxon', 'species:es', 'leaf_type')).lower()
+    for key, preset in rules.items():
+        if key.lower() in text and preset in c['presets']:
+            return preset
+    return None
+
+
 class Planner:
     def __init__(self, model, config=None, poles=()):
         self.model, self.config = model, configuration(config)
         self.records, self.occupied = [], {}
+        self._nudge_cache = {}
         self.layers = {}
         self.poles = [(Point(p['x'], -p['y']), int(p.get('layer', 0))) for p in poles]
         self.buildings = unary_union([b.footprint for b in model.buildings])
@@ -99,8 +115,9 @@ class Planner:
                 'surfaces': ss,
                 'road': union({'drivable', 'parking', 'biking'}),
                 'crossing': union({'crossing'}),
-                'support': union({'sidewalk', 'island', 'median', 'verge', 'grass', 'ground'}),
-                'walk': union({'sidewalk'}),
+                # SimDrive: plazas (Explanada), lawn and quays carry trees too
+                'support': union({'sidewalk', 'island', 'median', 'verge', 'grass', 'ground', 'plaza', 'lawn', 'quay', 'promenade'}),
+                'walk': union({'sidewalk', 'plaza', 'promenade'}),
             }
         # Mixed vegetation uses pit-to-pit clearance, which can exceed the
         # nominal spacing for custom presets. One neighboring cell must cover both.
@@ -144,6 +161,15 @@ class Planner:
         geom = self.layers.get(layer)
         pit = spec['pit_radius_m'] * max(1.0, scale)
         crown = spec['crown_radius_m'] * scale
+        if provenance == 'osm' and 'position' not in override and geom is not None:
+            # SimDrive: an OSM tree a little off its pavement (on the kerb line or the carriageway)
+            # moves to the nearest spot where its pit fits, up to osm_nudge_m; it keeps its
+            # original_position for review
+            moved = self._nudge(point, pit, layer, geom)
+            if moved is not None:
+                point = moved
+                rec['position'] = [point.x, point.y]
+                rec['nudged_m'] = round(Point(*original).distance(point), 2)
         footing = None
         if spec['kind'] == 'tree' and geom and geom['walk'].covers(point) and c.get('sidewalk_footing'):
             footing = copy.deepcopy(c['sidewalk_footing'])
@@ -195,6 +221,43 @@ class Planner:
             rec['footing'] = footing
         self.records.append(rec)
 
+    def _nudge(self, point, pit, layer, geom):
+        """Nearest point within ``osm_nudge_m`` whose pit (with a footing's surround if it would
+        get one) lies on planting surface clear of the road; None if the tree already fits or
+        nothing is near. The eroded surfaces are built once per layer and pit size."""
+        c = self.config
+        reach = c.get('osm_nudge_m', 2.0)
+        if reach <= 0:
+            return None
+        footing = c.get('sidewalk_footing')
+        need = max(pit, footing['radius_m'] * footing['scale']) if footing else pit
+        if geom['support'].covers(point.buffer(need)) and geom['road'].distance(point) >= need + c['road_clearance_m']:
+            return None
+        key = (layer, round(need, 2))
+        cache = self._nudge_cache
+        if key not in cache:
+            ok = geom['support'].buffer(-need)
+            if not geom['road'].is_empty:
+                ok = ok.difference(geom['road'].buffer(need + c['road_clearance_m']))
+            cache[key] = (ok, shapely.STRtree([g for g in getattr(ok, 'geoms', [ok]) if not g.is_empty]))
+        ok, tree = cache[key]
+        if ok.is_empty:
+            return None
+        best = None
+        for i in tree.query(point.buffer(reach)):
+            part = tree.geometries[i]
+            q = nearest_points(part, point)[0]
+            d = q.distance(point)
+            if d <= reach and (best is None or d < best[0]):
+                best = (d, q)
+        if best is None:
+            return None
+        # a hair inside, so covers() with the exact pit radius holds after rounding
+        d, q = best
+        if d > 1e-9:
+            q = Point(q.x + (q.x - point.x) / d * 0.02, q.y + (q.y - point.y) / d * 0.02)
+        return q
+
     def _pedestrian_clearance(self, p, pit, geom):
         # Preserve a walkable strip on at least one side of the tree pit. This is
         # a local corridor check, not a substitute for a complete pedestrian network.
@@ -217,9 +280,16 @@ class Planner:
     def run(self):
         c = self.config
         if c['include_observed']:
+            # SimDrive: the species OSM gives (palms, pines...) picks the preset; untagged trees take
+            # the preset of an observed zone they stand in (a palm promenade), else tree_preset
+            observed_zones = [(shape(z['geometry']), z['observed_preset']) for z in c['zones']
+                              if z.get('observed_preset') in c['presets']]
             for obj in sorted(self.model.objects, key=lambda o:o.id):
                 if obj.kind == 'tree':
-                    self.consider(obj.id, obj.position, c['tree_preset'], 'osm', int(obj.tags.get('layer') or 0))
+                    preset = species_preset(obj.tags, c)
+                    if preset is None:
+                        preset = next((zp for g, zp in observed_zones if g.covers(obj.position)), c['tree_preset'])
+                    self.consider(obj.id, obj.position, preset, 'osm', int(obj.tags.get('layer') or 0))
         for key, value in sorted(c['overrides'].items()):
             if key.startswith('manual:'):
                 self.consider(key, Point(*value['position']), value.get('preset', c['tree_preset']), 'manual', int(value.get('layer', 0)))

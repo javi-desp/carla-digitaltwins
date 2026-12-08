@@ -134,6 +134,9 @@ class JunctionRules:
     short_road_m: float        # non-junction roads shorter than this merge into a neighbour
     band_overlap_m2: float     # a road's full band may not cover another road's carriageway more
     plaza_sidewalk_m: float = 4.5     # sidewalk band along the corner buildings when no arm has one
+    # a movement whose path (arm to arm) runs further than this through building footprints is
+    # not connected: in a merged junction it would cut across the block (lanegraph step 7)
+    max_inside_buildings_m: float = 3.0
     chamfer_allowance_m: float = 15.0  # how far beyond an arm's face line a corner chamfer may open
     # junction cover polygon: "convex" = convex hull of the arm-end cross-sections (compact dense-
     # city clusters, DESIGN.md); "bounded" = union of the arm corridors and the connecting roads'
@@ -493,7 +496,7 @@ EU_DENSE = StreetProfile(
     elevation=ElevationRules(resample_m=2.0, smooth_window_m=10.0, datum_max_dist_m=25.0,
                              junction_blend_m=20.0, connecting_blend_m=15.0, mesh_grid_m=5.0,
                              bridge_abutment_m=12.0),   # ICGC MDT 2 m: ~6 cells of abutment ramp
-    sources=DataSources(ortho=("icgc", "ign_es", "osm_tiles"), dem=("icgc_mdt2m", "ign_wcs", "opentopo", "copernicus_aws")),
+    sources=DataSources(ortho=("icgc", "ign_pnoa_tiles", "ign_es", "osm_tiles"), dem=("icgc_mdt2m", "ign_wcs", "opentopo", "copernicus_aws")),
     building=BuildingRules(level_height_m=3.2, default_levels=5),
 )
 

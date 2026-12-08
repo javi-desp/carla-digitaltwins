@@ -51,9 +51,37 @@ def main():
     actor=found[0] if found else spawn(world,unreal.ProceduralVegetationTool,unreal.Vector(),unreal.Rotator(),label,'Vegetation')
     if not isinstance(actor,unreal.ProceduralVegetationTool):
         raise RuntimeError('Region label is already owned by another actor')
-    actor.set_editor_property('plan_file',unreal.FilePath(os.path.abspath(args.plan)))
-    if not actor.import_plan():
-        raise RuntimeError(actor.status)
+    # The tool rejects the whole plan when one plant's footing straddles a kerb or uneven
+    # ground ("... at <id>."). Drop each rejected plant, log it, and retry, so one tree that OSM
+    # puts on a sidewalk edge does not leave the whole map without vegetation.
+    import re
+    plan_path=os.path.abspath(args.plan)
+    dropped=[]
+    for _ in range(max(50,len(points)//10)):
+        actor.set_editor_property('plan_file',unreal.FilePath(plan_path))
+        if actor.import_plan():
+            break
+        # "Footing crosses a sidewalk edge ... at <id>." / "Invalid sidewalk footing for <id>."
+        # / "No planting surface beneath <id>; load the region ..." (a tree OSM puts over water
+        # or a gap in the ground mesh)
+        st=str(actor.status)
+        m=re.search(r' (?:at|for) (\S+?)\.?$',st) if 'footing' in st.lower() else \
+          re.search(r'No planting surface beneath (\S+?);',st)
+        if not m:
+            raise RuntimeError(actor.status)
+        bad=m.group(1)
+        kept=[p for p in plan['points'] if p.get('id')!=bad]
+        if len(kept)==len(plan['points']):
+            raise RuntimeError(actor.status)
+        unreal.log_warning('[bake_vegetation] dropping %s: %s'%(bad,actor.status))
+        dropped.append(bad)
+        plan={**plan,'points':kept}
+        points=plan['points']
+        plan_path=str(Path(args.report).with_name('filtered-plan.json'))
+        Path(plan_path).write_text(json.dumps(plan,indent=2)+'\n')
+    else:
+        raise RuntimeError('Too many rejected plants: '+actor.status)
+    args.plan=plan_path
     started=time.monotonic()
     actor.preview()
     while actor.is_generating():
@@ -75,7 +103,8 @@ def main():
         raise RuntimeError('Level save failed')
     report={'map':args.name,'region':args.region,'actor':label,'instances':actor.baked_instance_count,
             'plan_points':len(actor.points),'vegetation_points':len(points),
-            'footings':len(actor.points)-len(points),'seconds':time.monotonic()-started,'status':actor.status,'saved':True}
+            'footings':len(actor.points)-len(points),'seconds':time.monotonic()-started,'status':actor.status,
+            'dropped_plants':dropped,'saved':True}
     with open(args.report,'w') as f:json.dump(report,f,indent=2)
     print('VEGETATION_BAKED',json.dumps(report),flush=True)
 

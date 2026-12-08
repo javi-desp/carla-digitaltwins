@@ -531,7 +531,7 @@ def apply_tunnel_profiles(model: TwinModel, elevation: Elevation,
                          "%+.2f / %+.2f m", chain[0][0].id, len(chain), span,
                          "both portals in the data" if head_anchored and tail_anchored
                          else "clipped by the bbox", float(sunk.max()), len(cover), depth,
-                         -sink_head, -sink_tail)
+                         100.0 * E.tunnel_max_grade, -sink_head, -sink_tail)
         s0 = 0.0
         for r, entry in chain:
             line2d = _densified_line(r.reference_line, 4.0)
@@ -1079,6 +1079,11 @@ def _build_pipeline(args: argparse.Namespace, osm, bbox, frame: LocalFrame, out:
             model.metadata.setdefault("surfaces", {})["drivable_source"] = "correction"
             corr_reports["surfaces"] = {"applied": [{"op": o["op"], "id": o.get("id")} for o in ops
                                                     if o["op"] in corrections_mod.SURFACE_OPS]}
+    if ortho is not None:
+        # SimDrive: the ground fill is lawn only where the orthophoto is green
+        from .surfaces import split_lawn
+        with timer.stage("lawn"):
+            split_lawn(model, ortho)
     if any(o.get("op") == "control.set" and not o.get("disabled") for o in ops):
         from .controls import feature_collection as control_features
         model.metadata["control_annotations"] = control_features(ops)
@@ -1229,8 +1234,10 @@ def bake_export(args: argparse.Namespace) -> int:
         profiles.activate(prof)
     xodr = build_dir / f"{args.name}.xodr"
     out = Path(args.out) if args.out else build_dir / "ue"
+    from .sea import load_sea
     m = export_ue(model, out, name=args.name, xodr_path=xodr if xodr.exists() else None,
-                  tile_m=args.tile, buildings=not args.no_buildings)
+                  tile_m=args.tile, buildings=not args.no_buildings,
+                  sea=load_sea(build_dir / f"{args.name}.twin"))
     st = m["stats"]
     print(f"{st['assets']} assets, {st['triangles']} triangles, {st['spawn_points']} spawn points, "
           f"{st['buildings']} buildings, layers {st['layers']} -> {out / 'manifest.json'}")

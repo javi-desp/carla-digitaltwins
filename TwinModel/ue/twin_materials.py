@@ -45,6 +45,16 @@ def _p(rel):
 # canonical look (no jitter); a repeated entry is a deliberate second, jittered instance of
 # the same parent.
 MATERIAL_PARENTS = {
+    # the sea (twinmodel.sea). Water: CARLA's ocean master (Town10's sea family); the seabed
+    # and beaches take sandy ground.
+    "water": [_p("Water/MI_Beach")],  # Town10's sea (SM_Sea01): opaque, waves + foam
+    "seabed": [_p("Ground/MI_LargeLandscape_Rural")],
+    "beach": [_p("Ground/MI_Dirt")],  # + the beach sand textures (TEXTURE_OVERRIDES)
+    # landmarks (tools/landmarks.py): sandstone walls, blue glazed domes, brick tower caps
+    "landmark_stone": [_p("Facade/MI_Facade01")],  # stone facade with windows (slab facades)
+    "landmark_dome_blue": [_p("Ground/MI_Dirt")],
+    "landmark_roof": [_p("Facade/MI_Brick05_Opt")],
+    "landmark_water": [_p("Water/MI_Beach")],
     # all three are RoadPainter-free M_RoadMaster instances sharing T_Asphalt01_*, so the pool
     # costs almost no extra streaming
     "road": [
@@ -97,6 +107,16 @@ MATERIAL_PARENTS = {
         _p("Ground/MI_LargeLandscape_Interurban_2"),
         _p("Ground/MI_LargeLandscape_Grass"),           # the old flat grass, kept in the mix
     ],
+    # SimDrive: Alicante's squares and pedestrian areas (light stone slabs), the port's
+    # concrete quays and the paved ground fill (gaps between buildings and streets; lawn only
+    # where the orthophoto is green, see twinmodel.surfaces.split_lawn). Sidewalk masters:
+    # they keep their shipped tiling like the sidewalks.
+    "plaza": [_p("Sidewalk/MI_Sidewalk_21"), _p("Sidewalk/MI_Sidewalk_28"), _p("Sidewalk/MI_sidewalk_2_Local")],
+    "quay": [_p("Sidewalk/MI_Sidewalk_Residential"), _p("Sidewalk/MI_Sidewalk_20")],
+    # the Explanada de España: its wave mosaic (ue/assets/make_explanada.py) on the plain
+    # M_GeneralMaster instance, 8 m tile (SCALAR_OVERRIDES)
+    "explanada": [_p("Ground/MI_Dirt")],
+    "paved": [_p("Sidewalk/MI_Sidewalk_20"), _p("Sidewalk/MI_Sidewalk_Residential"), _p("Sidewalk/MI_Sidewalk_21")],
     # facade slabs (--buildings slabs). MI_Facade05/07 stay out: near-black glossy curtain
     # wall on the big flat twin walls (out/look_eixample/iter4)
     "building": [
@@ -104,6 +124,29 @@ MATERIAL_PARENTS = {
         _p("Facade/MI_Facade11"), _p("Facade/MI_Facade10"), _p("Facade/MI_Facade12"),
         _p("Facade/MI_Brick05_Opt"),
     ],
+}
+
+# Texture swaps on a pool member, for surfaces CARLA ships textures but no ground material for:
+# the beach sand only exists inside the shoreline water material (MI_Beach), so the beach takes
+# the plain M_GeneralMaster dirt instance with the sand textures.
+_SAND = "/Game/Carla/Static/GenericMaterials/Ground/Textures/BeachSand/"
+_DIRT = "/Game/Carla/Static/GenericMaterials/Ground/Textures/Dirt/"
+# SimDrive: textures the baker imports from ue/assets when the asset is missing
+TWIN_TEXTURES = "/Game/Carla/Static/Twins/Textures"
+TEXTURE_IMPORTS = {TWIN_TEXTURES + "/T_Explanada_D": "T_Explanada_D.png"}
+TEXTURE_OVERRIDES = {
+    "explanada": {"BaseColor": TWIN_TEXTURES + "/T_Explanada_D.T_Explanada_D"},
+    "beach": {"BaseColor": _SAND + "T_SandBeach_D.T_SandBeach_D",
+              "Normal": _SAND + "T_SandBeach_N.T_SandBeach_N"},
+    "landmark_dome_blue": {"BaseColor": GM + "/Sidewalk/Textures/T_floor_tiles_09_diff.T_floor_tiles_09_diff"},
+}
+# Colour and scalar overrides on top (M_GeneralMaster's tint): San Nicolás's dome is glazed blue
+VECTOR_OVERRIDES = {
+    "landmark_dome_blue": {"Tint Color": (0.05, 0.22, 0.75, 1.0)},
+}
+SCALAR_OVERRIDES = {
+    "explanada": {"Scale X": 0.125, "Scale Y": 0.125},  # one 8 m mosaic tile per 8 m
+    "landmark_dome_blue": {"Tint Intensity": 0.85},
 }
 
 # RoadPainter-bound instances: they must never appear in a pool (see the module docstring)
@@ -115,10 +158,12 @@ FORBIDDEN = ("MI_Road_Asphalt_A", "MI_Road_Asphalt_B", "MI_Road_Asphalt_B_Wet",
 KIND_KEY = {
     "drivable": "road", "parking": "road", "crossing": "road",
     "sidewalk": "sidewalk", "island": "sidewalk", "median": "sidewalk",
-    "verge": "grass", "ground": "ground", "groundplane": "ground", "boundary": "ground",
+    "verge": "grass", "ground": "paved", "groundplane": "paved", "boundary": "ground",
+    "plaza": "plaza", "quay": "quay", "lawn": "grass", "stairs": "plaza", "promenade": "explanada",
     "curb": "curb", "riser": "riser",
     "marking_white": "marking_white", "marking_yellow": "marking_yellow",
     "building": "building",
+    "water": "water", "seabed": "seabed", "farland": "ground", "pier": "sidewalk", "beach": "beach",
 }
 
 # The bake writes metric planar UVs (1 uv unit = 1 m) while the CARLA masters are tuned for
@@ -131,6 +176,9 @@ METRIC_UV_FACTOR = 100.0
 METRIC_UV_PARAMS = {
     "ground": ("Scale X", "Scale Y"),
     "grass": ("Scale X", "Scale Y"),
+    "seabed": ("Scale X", "Scale Y"),
+    "landmark_dome_blue": ("Scale X", "Scale Y"),
+    "beach": ("Scale X", "Scale Y"),
     "road": ("Base Scale", "Base Scale 2"),
 }
 METRIC_UV_FALLBACK = {"Scale X": 0.5, "Scale Y": 0.5, "Base Scale": 5.0, "Base Scale 2": 6.0}

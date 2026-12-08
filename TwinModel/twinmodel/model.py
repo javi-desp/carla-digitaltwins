@@ -25,7 +25,7 @@ SCHEMA_VERSION = "0.1"
 LaneType = Literal["driving", "sidewalk", "shoulder", "parking", "biking", "median", "verge", "none"]
 Direction = Literal["forward", "backward"]
 SurfaceKind = Literal["drivable", "sidewalk", "island", "crossing", "median", "parking", "ground", "verge",
-                      "tunnel_wall", "tunnel_ceiling"]
+                      "tunnel_wall", "tunnel_ceiling", "plaza", "quay", "lawn", "stairs", "promenade"]
 SurfaceSource = Literal["osm_tags", "area_highway", "imagery"]
 # "traffic_light"        the through head of an approach (OpenDRIVE type 1000001)
 # "traffic_light_arrow"  a protected-turn head: its own signal id, its own <validity> over the

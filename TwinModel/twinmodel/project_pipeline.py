@@ -3,6 +3,7 @@ from contextlib import contextmanager, redirect_stdout
 from .filelock import lock_exclusive, unlock
 from pathlib import Path
 import tempfile
+import time
 import uuid
 import re
 
@@ -216,7 +217,8 @@ class Pipeline:
                     work = run_dir/name
                     work.mkdir()
                     before = self.fingerprint(name)
-                    report['stages'][name] = {'state': 'running'}
+                    started = time.time()  # tools/bake_status.py: progress, ETA from earlier runs
+                    report['stages'][name] = {'state': 'running', 'started': started}
                     write(run_dir/'pipeline.json', report)
                     if name.startswith('unreal.') or name.endswith('.bake'):
                         from .project_target import checkpoint
@@ -239,14 +241,16 @@ class Pipeline:
                     if name != 'validate.model':
                         self.receipts['target_signature'] = self.target_signature()
                     write(self.state, self.receipts)
-                    report['stages'][name] = {'state': 'success', 'output': str(output)}
+                    report['stages'][name] = {'state': 'success', 'output': str(output), 'started': started,
+                                              'finished': time.time(), 'seconds': round(time.time() - started, 1)}
                     write(run_dir/'pipeline.json', report)
                 report['state'] = 'success'
             except Exception as exc:
                 report['state'] = 'failed'
                 report['error'] = str(exc)
                 if name in report['stages']:
-                    report['stages'][name] = {'state': 'failed', 'error': str(exc), 'input': before}
+                    report['stages'][name] = {'state': 'failed', 'error': str(exc), 'input': before,
+                                              'started': report['stages'][name].get('started'), 'finished': time.time()}
                 write(run_dir/'pipeline.json', report)
                 raise
             write(run_dir/'pipeline.json', report)

@@ -280,7 +280,14 @@ def main(argv):
                 layout = {"fallback_reason": str(exc)}
         required_ids = {lane.get("signal_id", sid) for lane in signal.get("lane_centers", [])}
         if not required_ids.issubset(bound):
-            raise ValueError("Rig omits independent lane signals: " + str(required_ids - set(bound)))
+            missing = required_ids - set(bound)
+            if os.environ.get("TWIN_STRICT_RIGS"):
+                raise ValueError("Rig omits independent lane signals: " + str(missing))
+            # Large real maps hit the odd junction whose lane-specific head the chosen rig
+            # cannot carry: place the rig with the heads it has and report the rest.
+            unreal.log_warning("[place_traffic_lights] %s: rig %s omits lane signals %s; placing "
+                               "without them" % (sid, os.path.basename(path), sorted(missing)))
+            layout = {**layout, "omitted_lane_signals": sorted(missing)}
         prepared[sid] = (path, text, bound, layout)
 
     # the tool appends map_logic.json under a per-map plugin folder; start clean

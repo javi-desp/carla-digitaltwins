@@ -92,7 +92,8 @@ def overpass_query(bbox_swne: tuple[float, float, float, float]) -> str:
     Highway ways and their nodes, the point features we turn into signals/objects,
     buildings (ways + multipolygon relations), surface parking lots (``amenity=parking`` ways +
     relations, for ``parking`` surfaces), ``area:highway`` ways and turn-restriction
-    relations. ``out body; >; out skel qt;`` recurses down to every referenced node.
+    relations; SimDrive: port land, quays, squares and pedestrian areas (``plaza`` / ``quay`` surfaces),
+    parks, gardens and grass (``lawn`` surfaces, where the OSM trees of a park stand). ``out body; >; out skel qt;`` recurses down to every referenced node.
     """
     s, w, n, e = bbox_swne
     bb = f"{s},{w},{n},{e}"
@@ -108,6 +109,15 @@ def overpass_query(bbox_swne: tuple[float, float, float, float]) -> str:
   relation["amenity"="parking"]({bb});
   way["area:highway"]({bb});
   relation["type"="restriction"]({bb});
+  way["landuse"~"^(port|harbour)$"]({bb});
+  relation["landuse"~"^(port|harbour)$"]({bb});
+  way["man_made"="quay"]({bb});
+  way["place"="square"]({bb});
+  relation["place"="square"]({bb});
+  relation["highway"="pedestrian"]({bb});
+  way["leisure"~"^(park|garden)$"]({bb});
+  relation["leisure"~"^(park|garden)$"]({bb});
+  way["landuse"~"^(grass|village_green)$"]({bb});
 );
 out body;
 >;

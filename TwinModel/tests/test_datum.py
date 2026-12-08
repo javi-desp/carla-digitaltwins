@@ -181,3 +181,51 @@ def test_validate_z_error_measures_xodr_vs_datum_not_dem(tmp_path):
     assert rep["z_error"]["p95"] < 0.02
     assert rep["z_error_dem"]["p95"] > 0.1
     assert "z_error_dem" in summary(rep)
+
+
+def test_fit_plane_ignores_cross_slope_of_almost_collinear_contacts():
+    # j1618 of AlicanteXL: a side street meeting a straight road, three contacts within 2 cm of
+    # one line and 0.1 m of z noise -> the old fit gave a 93 m/m cross slope (road 92 m off)
+    from twinmodel.datum import _fit_plane
+    P = np.array([[1316.7, 650.7, 44.1], [1322.8, 647.92, 44.0], [1327.8, 645.5, 44.0]])
+    a, b, c = _fit_plane(P)
+    assert np.hypot(a, b) < 0.05
+    # off the line, the plane stays at road height
+    assert abs(a * 1321.5 + b * 646.4 + c - 44.0) < 0.2
+    assert abs(a * 1323.9 + b * 646.0 + c - 44.0) < 0.2
+    # a real slope along the line is kept
+    Q = P.copy()
+    Q[:, 2] = [44.0, 44.6, 45.1]
+    a, b, c = _fit_plane(Q)
+    for x, y, z in Q:
+        assert abs(a * x + b * y + c - z) < 0.05
+    # a proper 2D spread still fits a tilted plane exactly
+    R = np.array([[0, 0, 10.0], [20, 0, 11.0], [0, 20, 12.0], [20, 20, 13.0]])
+    a, b, c = _fit_plane(R)
+    assert np.allclose([a, b, c], [0.05, 0.1, 10.0])
+
+
+def test_long_connecting_road_follows_the_terrain_away_from_its_junction():
+    # AlicanteXL j679c1: a 151 m connecting road round a roundabout on a slope was held on the
+    # junction's flat plane, 3 m under the ring road it met -- a 3 m step in the datum there
+    m = synthetic.four_way_junction()
+    m.elevation = _plane_dem(slope=0.05)
+    for r in m.roads:
+        c = np.asarray(r.reference_line.coords)[:, :2]
+        z = np.asarray([m.sample_dem_z(x, y) for x, y in c], dtype=float)
+        r.reference_line = LineString(np.column_stack([c, z]))
+    conn = [r for r in m.roads if r.junction_id is not None]
+    loop = conn[0]
+    a, b = np.asarray(loop.reference_line.coords)[[0, -1], :2]
+    far = np.array([60.0, 0.0])  # swings 60 m east, up the slope, and comes back
+    xy = np.array([a, a + (far - a) * 0.5, far, b + (far - b) * 0.5, b])
+    loop.reference_line = LineString(np.column_stack([xy, np.zeros(len(xy))]))
+    others = {r.id: np.asarray(r.reference_line.coords).copy() for r in conn[1:]}
+    st = harmonize_junction_z(m, blend_m=20.0)
+    assert st["connecting_roads_back_on_terrain"] == 1
+    c = np.asarray(loop.reference_line.coords)
+    i = int(np.argmax(c[:, 0]))
+    assert abs(c[i, 2] - m.sample_dem_z(c[i, 0], c[i, 1])) < 0.3   # on the terrain far out
+    # the junction's own short connecting roads are untouched by the new rule
+    st2 = harmonize_junction_z(m, blend_m=20.0)
+    assert st2["connecting_roads_back_on_terrain"] == 1

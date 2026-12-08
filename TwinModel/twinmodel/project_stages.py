@@ -1,5 +1,6 @@
 """Stage adapters around the canonical compiler, planners and Unreal scripts."""
 from pathlib import Path, PurePath, PurePosixPath
+import json
 import shlex
 import shutil
 import subprocess
@@ -9,23 +10,35 @@ from .project import ROOT, checksum, read, write
 from .project_pipeline import PrerequisiteError, StageFailure
 
 
-def unreal(pipe, script, arguments, work, label):
+def unreal(pipe, script, arguments, work, label, report=None):
     target = pipe.target
     # UE's -script= parser has no POSIX quoting; forward slashes keep shlex from quoting paths
     arg = lambda a: a.as_posix() if isinstance(a, PurePath) else str(a)
     command = [target['engine'], target['uproject'], '-run=pythonscript',
                '-script='+shlex.join([arg(Path(script)), *map(arg, arguments)]),
                '-nullrhi', '-unattended', '-nosound']
+    if '--report' in arguments:
+        report = Path(arguments[list(arguments).index('--report') + 1])
+    import time
+    started = time.time()
     with (work/(label+'.log')).open('w') as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
+        # On Windows the commandlet can exit 1 after the script finished: the navigation
+        # builders run in separate editor processes and resave the level's external actors, and
+        # the commandlet's own registry then logs handled ensures about the replaced files. When
+        # the script wrote its report during this run, let the caller validate the report instead.
+        if report is not None and report.exists() and report.stat().st_mtime >= started:
+            print(f'{label}: commandlet exited {result.returncode} after writing its report; '
+                  f'validating the report (see {work/(label+".log")})')
+            return
         raise StageFailure(f'{label} failed ({result.returncode}); inspect {work/(label+".log")}')
 
 
-def python_script(pipe, source, work, label):
+def python_script(pipe, source, work, label, report=None):
     script = work/(label+'.py')
     script.write_text(source)
-    unreal(pipe, script, [], work, label)
+    unreal(pipe, script, [], work, label, report=report)
 
 
 def require_report(path, field='saved'):
@@ -103,6 +116,30 @@ def execute(pipe, stage, work, run_dir):
                             '--manifest', ROOT/'ue/assets/sign_catalog_manifest.json']
             unreal(pipe, script, options, work, kind)
             require_report(work/(kind+'-report.json'), 'level_saved')
+        # Street lights (SimDrive): the twins had no light source at all, so night drives were
+        # dark. One CARLA BP_StreetLight every spacing_m along each carriageway/sidewalk kerb;
+        # placed here, before occupancy.export, so trees and furniture avoid the poles.
+        light_cfg_path = p.path('authoring/lighting.json')
+        light_cfg = read(light_cfg_path) if light_cfg_path.exists() else {}
+        if light_cfg.get('street_lights', True):
+            from street_lights import layout as street_light_layout
+            lamps, _skipped = street_light_layout(model_path, spacing=float(light_cfg.get('spacing_m', 25.0)))
+            lamps_path = work/'street_lights.json'
+            lamps_path.write_text(json.dumps(lamps))
+            unreal(pipe, ROOT/'ue/place_street_lights.py',
+                   [*shared, '--lights', lamps_path, '--lumens', light_cfg.get('lumens', 25000),
+                    '--report', work/'street-lights-report.json'], work, 'street_lights')
+            require_report(work/'street-lights-report.json', 'level_saved')
+        # Landmarks (SimDrive): simplified monuments (domes, towers, fountains) from the
+        # project's recipes, replacing the procedural buildings on their footprints.
+        if p.path('authoring/landmarks.json').exists():
+            from landmarks import main as build_landmarks
+            if build_landmarks([str(p.root), '--out', str(work/'landmarks')]):
+                raise StageFailure('landmark meshes failed')
+            unreal(pipe, ROOT/'ue/place_landmarks.py',
+                   [*shared, '--landmarks', work/'landmarks'/'landmarks.json',
+                    '--report', work/'landmarks-report.json'], work, 'landmarks')
+            require_report(work/'landmarks-report.json', 'level_saved')
         write(report, {'saved': True})
     elif stage in ('occupancy.export', 'validate.target'):
         # Load all spatial actors before reading physical supports or instance counts.
@@ -126,7 +163,7 @@ for a in actors:
         label=a.get_actor_label()
         if label in placements: raise RuntimeError('Duplicate placement region: '+label)
         placements[label]=a.get_editor_property('baked_instance_count')
-    if cls in ('DigitalTwinsTrafficLight','GeoTrafficSign'):
+    if cls in ('DigitalTwinsTrafficLight','GeoTrafficSign','BP_StreetLight_C'):
         loc=a.get_actor_location()
         rows.append(dict(x=loc.x/100,y=loc.y/100,z=loc.z/100,layer=0,name=a.get_name(),status='ok'))
 Path({str(work/'poles.json')!r}).write_text(json.dumps(rows,indent=2))
@@ -134,20 +171,36 @@ for label,count in {expected!r}.items():
     if placements.get(label)!=count: raise RuntimeError('Saved instance count mismatch: '+label)
 Path({str(report)!r}).write_text(json.dumps(dict(saved=True,actors=counts,placements=placements,level={pipe.target['level']!r})))
 '''
-        python_script(pipe, source, work, stage.replace('.', '_'))
+        python_script(pipe, source, work, stage.replace('.', '_'), report=report)
         require_report(report)
         if stage == 'occupancy.export':
             from shapely.geometry import Point
+            from shapely.strtree import STRtree
             rows = read(work/'poles.json')
+            # buffer every surface once and index them: testing each pole against every surface
+            # (re-buffering each time) is quadratic and took days on the larger maps
+            surfs = [(s.geometry.buffer(.75), int(s.tags.get('layer') or 0), s.z_offset)
+                     for s in model.surfaces]
+            tree = STRtree([g for g, _, _ in surfs])
             for row in rows:
                 point = Point(row['x'], -row['y'])
-                layers = {int(s.tags.get('layer') or 0) for s in model.surfaces
-                          if s.geometry.buffer(.75).covers(point)
-                          and abs(model.sample_z(point.x, point.y, layer=int(s.tags.get('layer') or 0))
-                                  + s.z_offset - row['z']) < 1.5}
+                dz = {}
+                for g, layer, zoff in (surfs[i] for i in tree.query(point)):
+                    if g.covers(point):
+                        d = abs(model.sample_z(point.x, point.y, layer=layer) + zoff - row['z'])
+                        if d < 1.5:
+                            dz[layer] = min(d, dz.get(layer, d))
+                layers = set(dz)
+                if len(layers) > 1 and 'StreetLight' not in row['name']:
+                    # two layers within 1.5 m (where a ramp meets the street below): the closest one
+                    layers = {min(dz, key=dz.get)}
                 if len(layers) != 1:
+                    if 'StreetLight' in row['name']:
+                        row['status'] = 'skip'  # a lamp on a kerb edge: not worth failing the bake
+                        continue
                     raise PrerequisiteError('Physical support has ambiguous surface/layer: '+row['name'])
                 row['layer'] = layers.pop()
+            rows = [r for r in rows if r.get('status') != 'skip']
             write(work/'poles.json', rows)
     elif stage.endswith('.plan'):
         tool = stage.split('.')[0]
