@@ -25,7 +25,7 @@ from shapely.geometry import Point
 from shapely.ops import unary_union
 
 from twinmodel import profiles
-from twinmodel.cli import apply_elevation, tunnel_road_ids
+from twinmodel.cli import _contact_z, apply_elevation, tunnel_road_ids
 from twinmodel.export.mesh import export_obj
 from twinmodel.export.xodr import export_xodr
 from twinmodel.frame import LocalFrame
@@ -221,6 +221,54 @@ def test_a_short_tunnel_sinks_its_portals_and_welds_the_approaches(short_tunnel)
             s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(c[:, :2], axis=0).T))])
             grade = np.abs(np.diff(c[:, 2]) / np.maximum(np.diff(s), 1e-6))
             assert grade.max() <= E.tunnel_max_grade + 0.005
+
+
+def test_a_portal_in_a_junction_welds_the_junction_arms(frame):
+    """The north portal of a short tunnel surfaces straight into a T with a surface street
+    (the j420 case in Alicante): no approach road of its own, so the weld goes through the
+    junction to the arms. Otherwise they stay on the ground and the junction plane mixes the
+    sunk portal with them — a metres-high step in the crossing."""
+    half = 60.0
+    data = _osm(frame, half, approaches=False)
+    data.ways = [w for w in data.ways if w.id != 4]
+    n_hi = data.ways[1].nodes[-1]
+    lo = data.ways[1].nodes[0]
+    nid = max(data.nodes) + 1
+
+    def node(x: float, y: float) -> int:
+        nonlocal nid
+        lon, lat = frame.to_wgs84(x, y)
+        data.nodes[nid] = OsmNode(nid, float(lat), float(lon))
+        nid += 1
+        return nid - 1
+
+    data.ways.append(OsmWay(3, [node(0.0, -300.0), node(0.0, -half - 60.0), lo], dict(APPROACH)))
+    data.ways.append(OsmWay(5, [node(-260.0, half), node(-120.0, half), n_hi,
+                                node(120.0, half), node(260.0, half)],
+                            {"highway": "tertiary", "lanes": "2", "name": "Top Street"}))
+    m = _build(frame, data)
+    el = m.metadata["elevation"]
+    assert el["tunnel_chains_sunk"] == 1 and el["portal_sink_m"] > 0.5, el
+    roads = {r.id: r for r in m.roads}
+    tunnels = _tunnel_roads(m)
+    north = [(t, end, link) for t in tunnels for end, link in (("start", t.predecessor), ("end", t.successor))
+             if link is not None and link.element == "junction"]
+    assert north, "the north portal must end in a junction"
+    t, end, link = north[0]
+    z_portal = _contact_z(t, end)
+    assert z_portal < -0.5, "the portal should have sunk"
+    arms = [r for r in m.roads if r.junction_id is None and r.id not in {x.id for x in tunnels}
+            and any(l is not None and l.element == "junction" and l.id == link.id
+                    for l in (r.predecessor, r.successor))]
+    assert len(arms) >= 2, [a.id for a in arms]
+    for a in arms:
+        contact = "start" if a.predecessor is not None and a.predecessor.element == "junction" \
+            and a.predecessor.id == link.id else "end"
+        assert abs(_contact_z(a, contact) - z_portal) <= 0.05, \
+            f"arm {a.id} left {_contact_z(a, contact) - z_portal:+.2f} m above the portal"
+        c = np.asarray(roads[a.id].reference_line.coords)
+        assert abs(c[-1 if contact == "start" else 0, 2]) < 0.05, "the dip fades out along the arm"
+    assert el["portals_welded"] >= 3, el      # south approach + both arms of the T
 
 
 def test_a_clipped_tunnel_stays_sunk(clipped_tunnel):

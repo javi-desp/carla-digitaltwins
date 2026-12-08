@@ -598,33 +598,71 @@ def weld_deck_abutments(model: TwinModel, roads: dict[str, Road],
 
     The same weld joins a tunnel portal to its approach (``deck_ids`` = the tunnel roads,
     ``what="portal"``): a portal that ``apply_tunnel_profiles`` had to sink pulls the approach
-    down into a trench."""
+    down into a trench.
+
+    A portal that ends in a junction (an underpass surfacing straight into a crossing, e.g. the
+    Autovía de Alicante underpass at j420) has no approach of its own: there the weld goes
+    *through the junction* to every arm a connecting road leads to from the portal
+    (``through_junctions``), so the arms dip to the portal level instead of staying on the
+    ground and leaving the junction plane a metres-high step between them. Only for portals:
+    a deck's abutment already sits on the ground the junction stands on."""
+    through_junctions = what == "portal"
     welded = 0
+    done: set[tuple[str, str]] = set()   # arm contacts already welded (two portals, one junction)
+
+    def weld(z_target: float, a: Road, contact: str, label: str) -> None:
+        nonlocal welded
+        if (a.id, contact) in done:
+            return
+        dz = z_target - _contact_z(a, contact)
+        if abs(dz) < 0.02:
+            return
+        done.add((a.id, contact))
+        log.info("%s %s -> %s/%s: welded a %+.2f m step, blended over %.0f m",
+                 what, label, a.id, contact, dz, blend_m)
+        welded += 1
+        cur, rest, budget, guard = a, dz, blend_m, 0
+        while cur is not None and abs(rest) > 0.02 and budget > 0.5 and guard < 8:
+            rest = _blend_from_contact(cur, contact, rest, budget)
+            budget -= cur.length
+            nxt = cur.successor if contact == "start" else cur.predecessor
+            if (rest == 0.0 or nxt is None or nxt.element != "road"
+                    or nxt.id in deck_ids or nxt.id not in roads):
+                break
+            cur, contact = roads[nxt.id], (nxt.contact or "start")
+            guard += 1
+
+    conns_by_junction: dict[str, list[Road]] = {}
+    if through_junctions:
+        for r in model.roads:
+            if r.junction_id is not None:
+                conns_by_junction.setdefault(str(r.junction_id), []).append(r)
+
     for d in model.roads:
         if d.junction_id is not None or d.id not in deck_ids:
             continue
         for end, link in (("start", d.predecessor), ("end", d.successor)):
-            if link is None or link.element != "road" or link.id in deck_ids:
+            if link is None or link.id in deck_ids:
                 continue
-            a = roads.get(link.id)
-            if a is None or a.junction_id is not None or link.contact is None:
-                continue
-            dz = _contact_z(d, end) - _contact_z(a, link.contact)
-            if abs(dz) < 0.02:
-                continue
-            log.info("%s %s/%s -> %s/%s: welded a %+.2f m step, blended over %.0f m",
-                     what, d.id, end, a.id, link.contact, dz, blend_m)
-            welded += 1
-            cur, contact, rest, budget, guard = a, link.contact, dz, blend_m, 0
-            while cur is not None and abs(rest) > 0.02 and budget > 0.5 and guard < 8:
-                rest = _blend_from_contact(cur, contact, rest, budget)
-                budget -= cur.length
-                nxt = cur.successor if contact == "start" else cur.predecessor
-                if (rest == 0.0 or nxt is None or nxt.element != "road"
-                        or nxt.id in deck_ids or nxt.id not in roads):
-                    break
-                cur, contact = roads[nxt.id], (nxt.contact or "start")
-                guard += 1
+            if link.element == "road":
+                a = roads.get(link.id)
+                if a is None or a.junction_id is not None or link.contact is None:
+                    continue
+                weld(_contact_z(d, end), a, link.contact, f"{d.id}/{end}")
+            elif link.element == "junction" and through_junctions:
+                for c in conns_by_junction.get(str(link.id), ()):
+                    # the arm at the far end of a connecting road that leaves from this portal
+                    ends = ((c.predecessor, c.successor), (c.successor, c.predecessor))
+                    for here, there in ends:
+                        if (here is None or here.element != "road" or here.id != d.id
+                                or there is None or there.element != "road"
+                                or there.id in deck_ids or there.id == d.id):
+                            continue
+                        a = roads.get(there.id)
+                        if a is None or a.junction_id is not None or there.contact is None:
+                            continue
+                        weld(_contact_z(d, end), a, there.contact,
+                             f"{d.id}/{end} through junction {link.id}")
     return welded
 
 
