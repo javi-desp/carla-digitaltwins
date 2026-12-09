@@ -227,6 +227,91 @@ def _stop_lines(model: TwinModel, crossing_union: BaseGeometry, junction_union: 
                 d += GIVE_WAY_DASH + GIVE_WAY_GAP
     return out
 
+
+# Direction arrows painted on each lane before a junction (SimDrive, 12/2026), from the lane's ``turn`` tag
+# (OSM turn:lanes). Drawn with marking strokes: a shaft along the lane and one head per direction. ~5 m long,
+# ARROW_BEFORE_END metres before the road end the lane drives into.
+ARROW_BEFORE_END = 7.0
+ARROW_STROKE = 0.20
+ARROW_TURN = {"through": "through", "left": "left", "slight_left": "left", "sharp_left": "left",
+              "right": "right", "slight_right": "right", "sharp_right": "right"}
+
+
+def _arrow_strokes(turns: Iterable[str]) -> list[list[tuple[float, float]]]:
+    """Strokes of an arrow in its own frame: u along the traffic (-2.5..2.5 m), v to the left."""
+    dirs = sorted({ARROW_TURN[t] for t in turns if t in ARROW_TURN})
+    if not dirs:
+        return []
+    strokes = [[(-2.5, 0.0), (1.0, 0.0)]]
+    tips = []
+    if "through" in dirs:
+        strokes.append([(1.0, 0.0), (2.5, 0.0)])
+        tips.append(((2.5, 0.0), (1.0, 0.0)))
+    for d, sv in (("left", 1.0), ("right", -1.0)):
+        if d in dirs:
+            tip = (2.0, 0.95 * sv)
+            strokes.append([(1.0, 0.0), tip])
+            tips.append((tip, (1.0, 0.95 * sv)))
+    for tip, frm in tips:
+        dx, dy = tip[0] - frm[0], tip[1] - frm[1]
+        n = math.hypot(dx, dy)
+        dx, dy = dx / n, dy / n
+        for a in (math.radians(32), -math.radians(32)):
+            bx = dx * math.cos(a) - dy * math.sin(a)
+            by = dx * math.sin(a) + dy * math.cos(a)
+            strokes.append([tip, (tip[0] - 0.85 * bx, tip[1] - 0.85 * by)])
+    return strokes
+
+
+def _lane_arrows(model: TwinModel, junction_union: BaseGeometry, layer_of) -> list[Marking]:
+    """Arrows on every driving lane with a ``turn`` tag whose end leads into a junction."""
+    junc = junction_union if junction_union is not None and not junction_union.is_empty else None
+    out: list[Marking] = []
+    for r in model.roads:
+        if r.junction_id is not None or r.length < 2 * ARROW_BEFORE_END:
+            continue
+        for forward in (True, False):
+            link = r.successor if forward else r.predecessor
+            if link is None or link.element != "junction":
+                continue
+            s_a = r.length - ARROW_BEFORE_END if forward else ARROW_BEFORE_END
+            ref = r.reference_line
+            p = ref.interpolate(s_a)
+            q = ref.interpolate(min(s_a + 0.5, r.length))
+            o = ref.interpolate(max(s_a - 0.5, 0.0))
+            dx, dy = q.x - o.x, q.y - o.y
+            n = math.hypot(dx, dy)
+            if n < 1e-6:
+                continue
+            ux, uy = (dx / n, dy / n) if forward else (-dx / n, -dy / n)   # along the traffic
+            lx, ly = -uy, ux                                                 # its left
+            t = 0.0
+            for ln in (r.lanes_right() if forward else r.lanes_left()):
+                w = aux_width_at(ln, r, s_a)
+                centre = t + w / 2.0
+                t += w
+                turns = ln.tags.get("turn")
+                if ln.type != "driving" or w < 2.0 or not turns:
+                    continue
+                if isinstance(turns, str):
+                    turns = turns.split(";")
+                # lane centre: right lanes are on -t (left normal of the reference line, which for forward
+                # traffic is the traffic's own left)
+                nx, ny = -dy / n, dx / n
+                sgn = -1.0 if forward else 1.0
+                cx, cy = p.x + nx * sgn * centre, p.y + ny * sgn * centre
+                strokes = _arrow_strokes(turns)
+                if not strokes:
+                    continue
+                layer = layer_of([r.id], [])
+                for st in strokes:
+                    pts = [(cx + ux * u + lx * v, cy + uy * u + ly * v) for u, v in st]
+                    line = LineString(pts)
+                    if junc is not None and line.intersects(junc):
+                        continue
+                    out.append(Marking(kind="solid", color="white", width=ARROW_STROKE, geometry=line, layer=layer))
+    return out
+
 def _lines(geom: BaseGeometry) -> list[LineString]:
     if geom is None or geom.is_empty:
         return []
@@ -2229,6 +2314,9 @@ def build_surfaces(model: TwinModel,
     stop_lines = _stop_lines(model, crossing_union, junction_union, part_layer)
     model.markings.extend(stop_lines)
     log.info("stop / give-way lines: %d markings", len(stop_lines))
+    arrows = _lane_arrows(model, junction_union, part_layer)
+    model.markings.extend(arrows)
+    log.info("lane arrows: %d strokes", len(arrows))
 
     # paved slivers never double a parking-lot surface (step 4b came after them)
     parking_union = _clean(unary_union([s.geometry for s in model.surfaces if s.kind == "parking"]))

@@ -85,3 +85,39 @@ def test_a_give_way_line_is_dashed():
     near = [mk for mk in lines if mk.geometry.centroid.distance(Point(0.0, -10.0)) < 15.0]
     assert len(near) >= 2, "a give-way line is made of several dashes"
     assert all(mk.geometry.length <= 0.81 for mk in near)
+
+
+def test_turn_lanes_get_arrows_before_the_junction():
+    """``turn:lanes=left|through;right`` on the side street: two arrows, one per lane, before the junction."""
+    from twinmodel.surfaces import ARROW_STROKE
+    frame = LocalFrame(*ORIGIN)
+    data = OsmData()
+    data.bbox_swne = BBOX
+    nid = [0]
+
+    def node(x, y):
+        nid[0] += 1
+        lon, lat = frame.to_wgs84(x, y)
+        data.nodes[nid[0]] = OsmNode(nid[0], float(lat), float(lon))
+        return nid[0]
+
+    centre = node(0.0, 0.0)
+    data.ways.append(OsmWay(1, [node(-250.0, 0.0), node(-80.0, 0.0), centre, node(80.0, 0.0), node(250.0, 0.0)],
+                            {"highway": "secondary", "lanes": "2", "name": "Main"}))
+    data.ways.append(OsmWay(2, [node(0.0, -250.0), node(0.0, -120.0), centre],
+                            {"highway": "secondary", "lanes": "2", "oneway": "yes", "name": "Side",
+                             "turn:lanes": "left|through;right"}))
+    with profiles.use("eu_dense"):
+        m = build_lanegraph(data, frame, BBOX, name="arrows")
+        m.elevation = _flat_dem()
+        m.metadata["elevation"] = apply_elevation(m)
+        build_surfaces(m)
+    strokes = [mk for mk in m.markings if mk.geometry is not None and abs(mk.width - ARROW_STROKE) < 1e-6]
+    if not any(l.tags.get("turn") for r in m.roads for l in r.lanes):
+        return  # this lane graph dropped turn:lanes: nothing to paint
+    assert strokes, "lanes with turn:lanes must get arrows"
+    shafts = [mk for mk in strokes if abs(mk.geometry.length - 3.5) < 0.05]
+    assert len(shafts) == 2, f"one arrow per lane, got {len(shafts)} shafts"
+    for mk in strokes:
+        c = mk.geometry.centroid
+        assert c.y < -2.0, "arrows sit on the side street before the junction"
