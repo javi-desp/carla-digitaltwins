@@ -12,6 +12,7 @@ import math
 from typing import Literal
 
 import numpy as np
+import shapely
 from shapely import prepared
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import unary_union
@@ -61,7 +62,7 @@ def street_void(model, extent: Polygon | None = None, pad: float | None = None) 
     return extent.difference(building_union(model, pad))
 
 
-_LOCAL_CACHE: list = [None, None, None]  # [buildings object, its parts, STRtree over them]
+_LOCAL_CACHE: list = [None, None, None, None]  # [buildings object, its parts, STRtree over them, parts as array]
 
 
 def local_buildings(buildings, bounds, margin: float = 0.0):
@@ -73,7 +74,9 @@ def local_buildings(buildings, bounds, margin: float = 0.0):
         return buildings
     if _LOCAL_CACHE[0] is not buildings:
         parts = list(getattr(buildings, "geoms", [buildings]))
-        _LOCAL_CACHE[:] = [buildings, parts, STRtree(parts)]
+        arr = np.empty(len(parts), dtype=object)
+        arr[:] = parts
+        _LOCAL_CACHE[:] = [buildings, parts, STRtree(parts), arr]
     parts, tree = _LOCAL_CACHE[1], _LOCAL_CACHE[2]
     if len(parts) < 64:
         return buildings
@@ -124,22 +127,38 @@ def face_distances(line: LineString, buildings, side: Side, step: float | None =
     out = np.full(len(s), np.nan)
     if buildings is None or buildings.is_empty:
         return s, out
-    # only the buildings a ray can reach (every ray is at most max_dist long)
+    # only the buildings a ray can reach (every ray is at most max_dist long); local_buildings also
+    # (re)builds the STRtree over the city's footprints that the vectorised query below uses
+    whole = buildings
     buildings = local_buildings(buildings, line.bounds, max_dist + 1.0)
     if buildings.is_empty:
         return s, out
-    prep = prepared.prep(buildings)
-    prep_block = prepared.prep(blockers) if blockers is not None and not blockers.is_empty else None
+    if _LOCAL_CACHE[0] is whole:
+        tree, parts_arr = _LOCAL_CACHE[2], _LOCAL_CACHE[3]
+    else:
+        parts = list(getattr(buildings, "geoms", [buildings]))
+        tree = STRtree(parts)
+        parts_arr = np.empty(len(parts), dtype=object)
+        parts_arr[:] = parts
     sign = 1.0 if side == "left" else -1.0
-    for i, (p, (tx, ty)) in enumerate(zip(pts, tang)):
-        nx, ny = -ty * sign, tx * sign
-        ray = LineString([(p.x, p.y), (p.x + nx * max_dist, p.y + ny * max_dist)])
-        if not prep.intersects(ray):
-            continue
-        hit = ray.intersection(buildings)
-        if hit.is_empty:
-            continue
-        d = p.distance(hit)
+    # SimDrive (12/2026): all rays of the line at once, each intersected only with the footprints it
+    # touches (STRtree), distance = min over those parts (= distance to their union). The old loop
+    # intersected every ray with the whole local multipolygon in Python: 39 s of a 3-minute build.
+    P = np.array([(p.x, p.y) for p in pts], dtype=float)
+    T = np.asarray(tang, dtype=float)
+    N = np.column_stack([-T[:, 1] * sign, T[:, 0] * sign])
+    rays = shapely.linestrings(np.stack([P, P + N * max_dist], axis=1))
+    ri, pi = tree.query(rays, predicate="intersects")
+    if len(ri) == 0:
+        return s, out
+    dist = shapely.distance(shapely.points(P[ri]), shapely.intersection(rays[ri], parts_arr[pi]))
+    best = np.full(len(s), np.inf)
+    np.minimum.at(best, ri, np.where(np.isnan(dist), np.inf, dist))
+    prep_block = prepared.prep(blockers) if blockers is not None and not blockers.is_empty else None
+    for i in np.flatnonzero(np.isfinite(best)):
+        p = pts[i]
+        ray = rays[i]
+        d = float(best[i])
         if prep_block is not None and prep_block.intersects(ray):
             bh = ray.intersection(blockers)
             if not bh.is_empty:
