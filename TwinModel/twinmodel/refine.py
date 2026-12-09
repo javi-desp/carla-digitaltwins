@@ -48,7 +48,7 @@ from typing import Any, Optional
 import numpy as np
 import shapely
 from scipy import ndimage
-from shapely.geometry import LineString, MultiPolygon, Polygon, shape
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, shape
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
@@ -825,7 +825,11 @@ def lane_keep_out(model: TwinModel, margin: float = 1.0):
                 lines.append(g)
     if not lines:
         return Polygon()
-    return unary_union(lines).buffer(margin, join_style="mitre", mitre_limit=2.0)
+    # Buffer the raw lines as one MultiLineString (GEOS unions the per-line buffers itself). Buffering
+    # unary_union(lines) instead -- the noded line network -- gives the same polygon (0.006 m2 apart on
+    # 94,000 m2) but took 84 s instead of 1 s on the small Alicante project (SimDrive, 12/2026).
+    flat = [g for l in lines for g in (l.geoms if hasattr(l, "geoms") else [l])]
+    return MultiLineString(flat).buffer(margin, join_style="mitre", mitre_limit=2.0)
 
 
 # --------------------------------------------------------------------------- layers
