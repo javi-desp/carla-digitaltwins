@@ -371,8 +371,12 @@ def main(argv=None):
         tex_name = f"T_Facade_{name}_{spec['id']}"
         (out / "meshes" / (tex_name + src.suffix)).write_bytes(src.read_bytes())
         textures.append({"file": f"meshes/{tex_name}{src.suffix}", "dest": f"{PHOTO_TEXTURE_DIR}/{tex_name}"})
+        # MI_Dirt (M_GeneralMaster) brightens 1.2x and adds a dirt normal map and puddles: the first in-game check
+        # (12/9) showed the photo washed out; the photo's own colours and flat relief instead
         extra_materials[key] = {"parent": "Ground/MI_Dirt", "texture_path": f"{PHOTO_TEXTURE_DIR}/{tex_name}",
-                                "uv": True, "scale": [1.0, 1.0], "tint_intensity": 0.0}
+                                "uv": True, "scale": [1.0, 1.0], "tint_intensity": 0.0,
+                                "scalars": {"Brightness": 1.0, "Contrast": 1.0, "Saturation": 1.0},
+                                "switches": {"Normal On/Off": False, "Puddles On/Off": False}}
         pos, nrm, uv, faces = b.arrays()
         asset = f"{name}_LM_photo_{spec['id']}"
         bbox = write_glb(out / "meshes" / f"{asset}.glb", asset, pos, nrm, uv, faces, key, (0.8, 0.75, 0.65))

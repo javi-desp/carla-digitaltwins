@@ -60,6 +60,9 @@ def tinted_materials(name, defs, mat_dir):
         mic = load_asset(mi_path) if unreal.EditorAssetLibrary.does_asset_exist(mi_path) else             tools.create_asset(mi_name, mat_dir, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
         unreal.MaterialEditingLibrary.set_material_instance_parent(mic, parent)
         scal = {"Tint Intensity": float(d.get("tint_intensity", 0.0))}
+        # any other M_GeneralMaster scalar (SimDrive: a photo facade needs Brightness 1, not MI_Dirt's 1.2)
+        for pn, val in (d.get("scalars") or {}).items():
+            scal[pn] = float(val)
         if d.get("scale"):
             scal["Scale X"], scal["Scale Y"] = float(d["scale"][0]), float(d["scale"][1])
         elif d.get("texture"):
@@ -87,6 +90,13 @@ def tinted_materials(name, defs, mat_dir):
                 t.set_editor_property("parameter_info", unreal.MaterialParameterInfo(name="BaseColor"))
                 t.set_editor_property("parameter_value", tex)
                 mic.set_editor_property("texture_parameter_values", [t])
+        # static switches the material asks for (SimDrive: a photo facade turns off the parent's dirt normal map and
+        # puddles, which put relief and wet patches on the photo)
+        for sw, on in (d.get("switches") or {}).items():
+            try:
+                unreal.MaterialEditingLibrary.set_material_instance_static_switch_parameter_value(mic, sw, bool(on))
+            except Exception as exc:
+                warn("%s: static switch %s: %s" % (mi_name, sw, exc))
         if d.get("uv"):
             for sw in ("World Position", "Triplanar"):
                 try:
