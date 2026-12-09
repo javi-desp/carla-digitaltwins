@@ -28,6 +28,8 @@ def load(model_dir: Path, name: str):
 
 
 def height_sampler(npz: Path):
+    if not npz.exists():
+        return lambda x, y: 0.0  # built without a DEM (a flat synthetic map such as the SimDrive circuit)
     e = np.load(npz)
     z, x0, y0, dx, dy = e["z"], float(e["x0"]), float(e["y0"]), float(e["dx"]), float(e["dy"])
 
