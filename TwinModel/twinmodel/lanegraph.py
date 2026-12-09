@@ -3814,6 +3814,12 @@ def _unsignalised_control(model: TwinModel, clusters: list[_Cluster], road_end_c
         if len(approaches) <= 2 and not (turns - {"through", None}):
             continue
         rule = "all_way_stop" if c.id in all_way_clusters else default_rule
+        # a roundabout entry (SimDrive, 12/2026): traffic on the ring has priority and every entry gives
+        # way (Reglamento General de Circulación art. 57; Vienna Convention), whatever the road classes --
+        # a primary avenue entering a tertiary ring used to get the priority sign and the ring the yield
+        ring = {(r.id, fwd) for r, fwd, _ in approaches if r.tags.get("junction") in ("roundabout", "circular")}
+        if ring and len(ring) < len(approaches) and rule != "all_way_stop":
+            rule = "roundabout"
         n_junctions += 1
         per_rule[rule] += 1
         if rule in ("priority_right", "osm"):
@@ -3824,13 +3830,18 @@ def _unsignalised_control(model: TwinModel, clusters: list[_Cluster], road_end_c
                   for r, fwd, lanes in approaches}
         best = max(weight.values())
         major = {k for k, v in weight.items() if v == best}
-        if rule == "all_way_stop" or len(major) == len(weight):
+        if rule == "roundabout":
+            major = ring
+        elif rule == "all_way_stop" or len(major) == len(weight):
             major = set()
         minor_kind = "stop" if rule in ("all_way_stop", "minor_stop") else "yield"
         for r, forward, lanes in approaches:
             if (r.id, forward) in osm_regulated:
                 per_kind["osm"] += 1
                 continue
+            if rule == "roundabout" and (r.id, forward) in ring:
+                per_kind["roundabout_ring"] += 1
+                continue  # the ring carries no sign of its own; the entries give way to it
             kind = "priority_road" if (r.id, forward) in major else minor_kind
             s = r.length if forward else 0.0
             out.append(_make_signal(next_id(), kind, r, s, _signal_side(r, forward), forward,
