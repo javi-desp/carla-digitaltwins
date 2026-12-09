@@ -114,7 +114,8 @@ def stages_per_junction(xodr_path):
 # Green time by how many stages the junction cycles through, so a 3- or 4-stage plan does not
 # make a vehicle wait a minute at a red (cycle = stages x (green + amber + all-red)).
 # Index = stage count, clamped; mirrors twinmodel.profiles.JunctionRules.signal_green_s.
-STAGE_GREEN_S = [10.0, 10.0, 10.0, 8.0, 6.0]
+# SimDrive (12/2026): 15 s for 2-3 stages (10 s left a queue of three cars behind at every red).
+STAGE_GREEN_S = [15.0, 15.0, 15.0, 12.0, 8.0]
 
 
 def load_rigs(path):

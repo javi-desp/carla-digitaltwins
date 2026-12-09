@@ -4172,8 +4172,13 @@ def _build_signals(model: TwinModel, osm: OsmData, node_xy: dict, clusters: list
     if P.junction.lane_signal_phases:
         from .lane_signals import split_lane_signals
         stats["additional_lane_signals"] = split_lane_signals(model)
-    from .pedestrian_signals import connect_pedestrian_signals
-    stats["pedestrian_stages"] = connect_pedestrian_signals(model)
+    # An exclusive walk stage only when the profile asks for it (signal_ped_stage). Otherwise each head
+    # stays on the stage where its own street is red, i.e. it walks with the parallel traffic, as in
+    # Spain (turning vehicles give way to pedestrians, RGC art. 65): SimDrive 12/2026 -- the exclusive
+    # stage plus its clearance took 31 s of a 57 s cycle on the circuit's crossing.
+    if P.junction.signal_ped_stage:
+        from .pedestrian_signals import connect_pedestrian_signals
+        stats["pedestrian_stages"] = connect_pedestrian_signals(model)
 
 
 def _frame_xy(model: TwinModel, n: OsmNode) -> tuple[float, float]:

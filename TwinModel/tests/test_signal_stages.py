@@ -286,17 +286,23 @@ def test_pedestrian_heads_are_type_1000002_over_sidewalk_lanes(model):
 
 def test_pedestrian_head_walks_when_its_own_street_is_red(model):
     """The head is put in a stage that greens no approach of the street it crosses."""
+    from twinmodel import profiles
     ctl_of = {c.id: c for c in model.controllers}
-    # A protected walk stage must contain no vehicle movements.
     veh_road = {s.id: s.road_id for s in model.signals
                 if s.kind in ("traffic_light", "traffic_light_arrow")}
     peds = [s for s in model.signals if s.kind == "traffic_light_ped" and s.controller_id]
     assert peds
+    exclusive = profiles.by_name("eu_dense").junction.signal_ped_stage
     for p in peds:
         green_roads = {veh_road[sid] for sid in ctl_of[p.controller_id].signal_ids
                        if sid in veh_road}
-        assert not green_roads, \
-            f"{p.id} crosses {p.road_id} in stage {p.controller_id}, which greens it"
+        if exclusive:
+            # a protected walk stage contains no vehicle movement at all
+            assert not green_roads, f"{p.id} walks in stage {p.controller_id}, which greens {green_roads}"
+        else:
+            # walking with the parallel traffic (SimDrive / Spain): never while its own street is green
+            assert p.road_id not in green_roads, \
+                f"{p.id} crosses {p.road_id} in stage {p.controller_id}, which greens it"
 
 
 def test_pedestrian_heads_do_not_change_the_vehicle_plan(model):

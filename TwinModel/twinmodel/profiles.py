@@ -197,7 +197,7 @@ class JunctionRules:
     #   "per_approach":   one stage per approach direction, always.
     signal_stages: Literal["opposing_pairs", "per_approach"] = "opposing_pairs"
     signal_max_stages: int = 4
-    signal_green_s: float = 10.0
+    signal_green_s: float = 15.0
     signal_amber_s: float = 3.0
     signal_allred_s: float = 2.0
     signal_ped_stage: bool = False
