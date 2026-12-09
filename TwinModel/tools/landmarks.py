@@ -265,11 +265,13 @@ def facade_photo(mb, spec, model, frame, footprints):
     z_floor = float(zs.min())
     z0 = z_floor - SINK
     z1 = z_floor + float(spec["height"])
-    v0 = -SINK / float(spec["height"])                     # the sunk strip repeats the bottom row
+    # v runs DOWN the image (glTF / UE: v = 0 is the top row): the first in-game check (12/9) showed the
+    # facade upside down with v up. The sunk strip below the ground repeats the bottom row.
+    v_top, v_bot = 0.0, 1.0 + SINK / float(spec["height"])
     normal = np.array([n[0], n[1], 0.0])
     # counter-clockwise seen from outside (the side the normal points to)
     _quad(mb, (a2[0], a2[1], z0), (b2[0], b2[1], z0), (b2[0], b2[1], z1), (a2[0], a2[1], z1), normal,
-          [[u_a, v0], [u_b, v0], [u_b, 1.0], [u_a, 1.0]])
+          [[u_a, v_bot], [u_b, v_bot], [u_b, v_top], [u_a, v_top]])
     return True
 
 

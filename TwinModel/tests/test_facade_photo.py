@@ -48,12 +48,12 @@ def test_reversed_from_to_still_faces_out_and_keeps_u():
     assert np.allclose(uv[east, 0], 0.0) and np.allclose(uv[~east, 0], 1.0)   # u = 0 at "from" (east)
 
 
-def test_u_runs_from_from_to_to_and_v_up():
+def test_u_runs_from_from_to_to_and_v_down_the_image():
     pos, nrm, uv, faces = _quad((2.0, 0.0), (38.0, 0.0))
     left = pos[:, 0] < 20
     assert np.allclose(uv[left, 0], 0.0) and np.allclose(uv[~left, 0], 1.0)
     top = pos[:, 2] > 20
-    assert np.allclose(uv[top, 1], 1.0) and np.all(uv[~top, 1] < 0.0)
+    assert np.allclose(uv[top, 1], 0.0) and np.all(uv[~top, 1] > 1.0)   # v = 0 at the top row of the photo
 
 
 def test_unknown_building_is_skipped():
