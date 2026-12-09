@@ -17,7 +17,7 @@ ORIGIN = (37.7815, -122.4040)
 BBOX = (37.7790, -122.4080, 37.7840, -122.4000)
 
 
-def _roundabout():
+def _roundabout(R=30.0, ring_class="tertiary"):
     frame = LocalFrame(*ORIGIN)
     d = OsmData()
     d.bbox_swne = BBOX
@@ -29,9 +29,8 @@ def _roundabout():
         d.nodes[nid[0]] = OsmNode(nid[0], float(lat), float(lon))
         return nid[0]
 
-    R = 30.0
     ring = [node(R * math.cos(math.radians(a)), R * math.sin(math.radians(a))) for a in range(0, 360, 15)]
-    d.ways.append(OsmWay(1, ring + [ring[0]], {"highway": "tertiary", "junction": "roundabout", "lanes": "2"}))
+    d.ways.append(OsmWay(1, ring + [ring[0]], {"highway": ring_class, "junction": "roundabout", "lanes": "2"}))
     for k, a in enumerate((0, 90, 180, 270)):
         x, y = R * math.cos(math.radians(a)), R * math.sin(math.radians(a))
         d.ways.append(OsmWay(10 + k, [node(x * 8, y * 8), node(x * 3, y * 3), ring[a // 15]],
@@ -63,3 +62,12 @@ def test_each_entry_gets_a_roundabout_sign_before_the_yield():
             r = roads[s.road_id]
             assert r.tags.get("junction") not in ("roundabout", "circular")
             assert 2.0 <= (r.length - s.s if s.orientation == "+" else s.s) <= 3.0
+
+
+def test_small_roundabout_held_whole_by_one_junction():
+    """A 20 m ring is absorbed into one junction: its arms are the only approaches. They used to fall
+    back to the major/minor rule (the primary avenues got the priority sign); all must give way."""
+    m = _roundabout(R=20.0)
+    kinds = [str(getattr(s.kind, "value", s.kind)) for s in m.signals]
+    assert kinds.count("yield") == 4 and "priority_road" not in kinds
+    assert kinds.count("roundabout") == 4

@@ -3775,7 +3775,7 @@ def _no_entry_signals(plain_roads: list[Road], road_end_cluster: dict, next_id, 
 def _unsignalised_control(model: TwinModel, clusters: list[_Cluster], road_end_cluster: dict,
                           plain_roads: list[Road], signalised: set[str],
                           osm_regulated: set[tuple[str, bool]], all_way_clusters: set[str],
-                          next_id, stats: dict) -> list[Signal]:
+                          next_id, stats: dict, ring_way_ids: frozenset = frozenset()) -> list[Signal]:
     """Regulatory signs on the approaches of every junction that has no traffic light.
 
     Without one the Traffic Manager treats the crossing as free: ``LocalizationStage`` only
@@ -3819,6 +3819,10 @@ def _unsignalised_control(model: TwinModel, clusters: list[_Cluster], road_end_c
         # a primary avenue entering a tertiary ring used to get the priority sign and the ring the yield
         ring = {(r.id, fwd) for r, fwd, _ in approaches if r.tags.get("junction") in ("roundabout", "circular")}
         if ring and len(ring) < len(approaches) and rule != "all_way_stop":
+            rule = "roundabout"
+        # a small roundabout that one junction holds whole (its ring way absorbed into the cluster): the
+        # ring is inside the junction, every approach is an entry and every entry gives way (12/2026)
+        if not ring and c.way_ids & ring_way_ids and rule != "all_way_stop":
             rule = "roundabout"
         n_junctions += 1
         per_rule[rule] += 1
@@ -4138,7 +4142,9 @@ def _build_signals(model: TwinModel, osm: OsmData, node_xy: dict, clusters: list
     # ---- unsignalised junctions: something must govern them (Phase 5b)
     signals.extend(_unsignalised_control(model, clusters, road_end_cluster, plain_roads,
                                          set(signalised), osm_regulated, all_way_clusters,
-                                         next_id, stats))
+                                         next_id, stats,
+                                         frozenset(w.id for w in osm.ways
+                                                   if w.tags.get("junction") in ("roundabout", "circular"))))
     # ---- no entry at the exit of one-way streets (SimDrive)
     signals.extend(_no_entry_signals(plain_roads, road_end_cluster, next_id, stats))
 
