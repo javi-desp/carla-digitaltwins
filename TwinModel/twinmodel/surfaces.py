@@ -141,6 +141,92 @@ def _parts(geom: BaseGeometry) -> list[Polygon]:
     return []
 
 
+
+# Stop / give-way lines (SimDrive, 12/2026): painted across the lanes a STOP, give-way sign or traffic light
+# controls, where traffic waits before the junction. Spanish Reglamento de Circulación: STOP and traffic-light
+# lines are solid, 40 cm wide; the give-way line is dashed (0.8 m dash, 0.4 m gap), also 40 cm.
+STOP_LINE_KINDS = {"stop": "solid", "traffic_light": "solid", "yield": "dashed"}
+STOP_LINE_WIDTH = 0.40
+GIVE_WAY_DASH, GIVE_WAY_GAP = 0.8, 0.4
+STOP_LINE_CROSSING_CLEARANCE = 1.0   # m between the line and a zebra crossing in front of it
+
+
+def _stop_lines(model: TwinModel, crossing_union: BaseGeometry, junction_union: BaseGeometry,
+                layer_of) -> list[Marking]:
+    """Stop and give-way lines for every stop / give-way / traffic-light signal on a plain road.
+
+    The line spans the driving lanes the signal is valid for (its ``validities``, or every driving lane
+    of the side its ``orientation`` faces) at the signal's ``s``; when that falls on a zebra crossing it
+    moves back (against the traffic) until it clears it by ``STOP_LINE_CROSSING_CLEARANCE``. One line per
+    road end and side (traffic lights come one per lane)."""
+    roads = {r.id: r for r in model.roads}
+    cross = crossing_union if crossing_union is not None and not crossing_union.is_empty else None
+    junc = junction_union if junction_union is not None and not junction_union.is_empty else None
+    done: set[tuple] = set()
+    out: list[Marking] = []
+    for sig in model.signals:
+        kind = str(getattr(sig.kind, "value", sig.kind))
+        style = STOP_LINE_KINDS.get(kind)
+        r = roads.get(sig.road_id)
+        if style is None or r is None or r.junction_id is not None or r.length < 2.0:
+            continue
+        forward = sig.orientation != "-"          # '+': valid for traffic moving along +s (right lanes)
+        side_lanes = r.lanes_right() if forward else r.lanes_left()
+        valid = set()
+        for a, b in (sig.validities or []):
+            lo, hi = min(a, b), max(a, b)
+            valid.update(range(lo, hi + 1))
+        s0 = float(min(max(sig.s, 0.3), r.length - 0.3))
+        key = (r.id, forward, round(s0 / 5.0))
+        if key in done:
+            continue
+        # t range of the controlled driving lanes at s0 (lanes counted outward from the reference line)
+        t, t_in, t_out = 0.0, None, None
+        for ln in side_lanes:
+            w = aux_width_at(ln, r, s0)
+            if ln.type == "driving" and w > 0.5 and (not valid or ln.id in valid):
+                t_in = t if t_in is None else t_in
+                t_out = t + w
+            t += w
+        if t_in is None:
+            continue
+        sign = -1.0 if forward else 1.0           # right of the reference line is -t
+        ref = r.reference_line
+        step = -1.0 if forward else 1.0           # back against the traffic
+        line = None
+        for k in range(12):
+            s = s0 + step * 0.75 * k
+            if s < 0.2 or s > r.length - 0.2:
+                break
+            p = ref.interpolate(s)
+            q = ref.interpolate(min(s + 0.5, r.length))
+            o = ref.interpolate(max(s - 0.5, 0.0))
+            dx, dy = q.x - o.x, q.y - o.y
+            n = math.hypot(dx, dy)
+            if n < 1e-6:
+                break
+            nx, ny = -dy / n, dx / n              # left normal
+            a = (p.x + nx * sign * (t_in + 0.1), p.y + ny * sign * (t_in + 0.1))
+            b = (p.x + nx * sign * (t_out - 0.1), p.y + ny * sign * (t_out - 0.1))
+            cand = LineString([a, b])
+            if (cross is None or cand.distance(cross) >= STOP_LINE_CROSSING_CLEARANCE) and                     (junc is None or not cand.buffer(STOP_LINE_WIDTH / 2).intersects(junc)):
+                line = cand
+                break
+        if line is None:
+            continue
+        done.add(key)
+        layer = layer_of([r.id], [])
+        if style == "solid":
+            out.append(Marking(kind="solid", color="white", width=STOP_LINE_WIDTH, geometry=line, layer=layer))
+        else:
+            d = 0.0
+            while d < line.length - 0.2:
+                seg = substring(line, d, min(d + GIVE_WAY_DASH, line.length))
+                if seg.length > 0.2:
+                    out.append(Marking(kind="solid", color="white", width=STOP_LINE_WIDTH, geometry=seg, layer=layer))
+                d += GIVE_WAY_DASH + GIVE_WAY_GAP
+    return out
+
 def _lines(geom: BaseGeometry) -> list[LineString]:
     if geom is None or geom.is_empty:
         return []
@@ -2137,6 +2223,12 @@ def build_surfaces(model: TwinModel,
                 if line.length > 0.3:
                     model.markings.append(Marking(kind=mk.kind, color=mk.color, width=mk.width,
                                                   geometry=line, layer=part_layer([r.id], [])))
+
+    # 7b. stop and give-way lines before the junctions (SimDrive)
+    crossing_union = _clean(unary_union([s.geometry for s in model.surfaces if s.kind == "crossing"]))
+    stop_lines = _stop_lines(model, crossing_union, junction_union, part_layer)
+    model.markings.extend(stop_lines)
+    log.info("stop / give-way lines: %d markings", len(stop_lines))
 
     # paved slivers never double a parking-lot surface (step 4b came after them)
     parking_union = _clean(unary_union([s.geometry for s in model.surfaces if s.kind == "parking"]))

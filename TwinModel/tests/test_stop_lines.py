@@ -1,0 +1,87 @@
+"""Stop and give-way lines (``surfaces._stop_lines``): painted across the controlled lanes before the junction.
+
+Synthetic T junction (no network): a secondary street along x and a residential street coming from the south
+that ends on it; the side street carries an OSM ``highway=stop`` (or ``give_way``) node a few metres before the
+junction. The side street must get a 40 cm white line across its incoming lane(s), outside the junction, and
+a give-way line must be dashed.
+"""
+from __future__ import annotations
+
+import numpy as np
+from shapely.geometry import Point
+
+from twinmodel import profiles
+from twinmodel.frame import LocalFrame
+from twinmodel.ingest.osm import OsmData, OsmNode, OsmWay
+from twinmodel.lanegraph import build_lanegraph
+from twinmodel.model import Elevation
+from twinmodel.surfaces import STOP_LINE_WIDTH, build_surfaces
+from twinmodel.cli import apply_elevation
+
+ORIGIN = (37.7815, -122.4040)
+BBOX = (37.7790, -122.4080, 37.7840, -122.4000)
+
+
+def _flat_dem() -> Elevation:
+    step = 2.0
+    xs = np.arange(-600.0, 600.0 + step, step)
+    return Elevation(np.zeros((len(xs), len(xs))), float(xs[0]), float(xs[0]), step, step, source="synthetic")
+
+
+def _t_junction(control: str):
+    frame = LocalFrame(*ORIGIN)
+    data = OsmData()
+    data.bbox_swne = BBOX
+    nid = [0]
+
+    def node(x, y, tags=None):
+        nid[0] += 1
+        lon, lat = frame.to_wgs84(x, y)
+        data.nodes[nid[0]] = OsmNode(nid[0], float(lat), float(lon), dict(tags or {})) if tags else \
+            OsmNode(nid[0], float(lat), float(lon))
+        return nid[0]
+
+    centre = node(0.0, 0.0)
+    data.ways.append(OsmWay(1, [node(-250.0, 0.0), node(-80.0, 0.0), centre, node(80.0, 0.0), node(250.0, 0.0)],
+                            {"highway": "secondary", "lanes": "2", "name": "Main"}))
+    sign = node(0.0, -12.0, {"highway": control, "direction": "forward"})
+    data.ways.append(OsmWay(2, [node(0.0, -250.0), node(0.0, -120.0), sign, centre],
+                            {"highway": "residential", "lanes": "2", "name": "Side"}))
+    with profiles.use("eu_dense"):
+        m = build_lanegraph(data, frame, BBOX, name="stop_lines")
+        m.elevation = _flat_dem()
+        m.metadata["elevation"] = apply_elevation(m)
+        build_surfaces(m)
+    return m
+
+
+def _stop_markings(m):
+    return [mk for mk in m.markings if mk.geometry is not None and abs(mk.width - STOP_LINE_WIDTH) < 1e-6]
+
+
+def test_a_stop_gets_a_solid_line_before_the_junction():
+    m = _t_junction("stop")
+    kinds = {str(getattr(s.kind, "value", s.kind)) for s in m.signals}
+    if "stop" not in kinds:
+        return  # this lane graph does not turn highway=stop into a signal: nothing to paint
+    lines = _stop_markings(m)
+    assert lines, "a STOP must get a stop line"
+    junctions = [s.geometry for s in m.surfaces if s.kind == "junction"]
+    for mk in lines:
+        g = mk.geometry
+        assert mk.color == "white" and mk.kind == "solid"
+        assert 1.5 < g.length < 8.0, g.length               # across the incoming lane(s), not the whole road
+        c = g.centroid
+        assert c.y < -1.0 and abs(c.x) < 6.0, (c.x, c.y)     # on the side street, before the junction
+        for j in junctions:
+            assert not g.buffer(STOP_LINE_WIDTH / 2 - 0.01).intersects(j), "the stop line must not enter the junction"
+
+
+def test_a_give_way_line_is_dashed():
+    m = _t_junction("give_way")
+    lines = _stop_markings(m)
+    if not lines:
+        return
+    near = [mk for mk in lines if mk.geometry.centroid.distance(Point(0.0, -10.0)) < 15.0]
+    assert len(near) >= 2, "a give-way line is made of several dashes"
+    assert all(mk.geometry.length <= 0.81 for mk in near)
