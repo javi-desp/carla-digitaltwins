@@ -149,6 +149,38 @@ STOP_LINE_KINDS = {"stop": "solid", "traffic_light": "solid", "yield": "dashed"}
 STOP_LINE_WIDTH = 0.40
 GIVE_WAY_DASH, GIVE_WAY_GAP = 0.8, 0.4
 STOP_LINE_CROSSING_CLEARANCE = 1.0   # m between the line and a zebra crossing in front of it
+# Symbols painted in each controlled lane behind the line (Spanish M-6.4 "STOP" text and M-6.5 give-way
+# triangle, urban size): elongated along the traffic so they read in perspective from the driver's seat.
+SYMBOL_GAP = 1.5                         # m between the line and the near end of the symbol
+STOP_TEXT_LEN, STOP_LETTER_W, STOP_LETTER_GAP, STOP_STROKE = 2.4, 0.5, 0.12, 0.15
+YIELD_TRI_LEN, YIELD_TRI_BASE, YIELD_STROKE = 3.0, 1.1, 0.25
+# Block letters in a unit box (x to the right across the lane, y forward along the traffic)
+_GLYPHS = {
+    "S": [[(1, 1), (0, 1), (0, 0.5), (1, 0.5), (1, 0), (0, 0)]],
+    "T": [[(0, 1), (1, 1)], [(0.5, 1), (0.5, 0)]],
+    "O": [[(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]],
+    "P": [[(0, 0), (0, 1), (1, 1), (1, 0.5), (0, 0.5)]],
+}
+
+
+def _symbol_strokes(kind: str) -> tuple[list[list[tuple[float, float]]], float, float]:
+    """Strokes of a lane symbol in its own frame (u along the traffic, 0 at the end nearest the line and
+    negative towards the driver; v to the traffic's left), its length along u and its stroke width."""
+    strokes: list[list[tuple[float, float]]] = []
+    if kind == "stop":
+        total = 4 * STOP_LETTER_W + 3 * STOP_LETTER_GAP
+        for i, ch in enumerate("STOP"):
+            x0 = -total / 2 + i * (STOP_LETTER_W + STOP_LETTER_GAP)
+            for g in _GLYPHS[ch]:
+                # x across (to the driver's right = -v), y forward (u), letter top nearest the line
+                strokes.append([(-STOP_TEXT_LEN + y * STOP_TEXT_LEN, -(x0 + x * STOP_LETTER_W)) for x, y in g])
+        return strokes, STOP_TEXT_LEN, STOP_STROKE
+    if kind == "yield":
+        # outline triangle: base across the lane next to the line, apex pointing back at the driver
+        h = YIELD_TRI_BASE / 2
+        strokes.append([(0.0, h), (0.0, -h), (-YIELD_TRI_LEN, 0.0), (0.0, h)])
+        return strokes, YIELD_TRI_LEN, YIELD_STROKE
+    return [], 0.0, 0.0
 
 
 def _stop_lines(model: TwinModel, crossing_union: BaseGeometry, junction_union: BaseGeometry,
@@ -182,11 +214,13 @@ def _stop_lines(model: TwinModel, crossing_union: BaseGeometry, junction_union: 
             continue
         # t range of the controlled driving lanes at s0 (lanes counted outward from the reference line)
         t, t_in, t_out = 0.0, None, None
+        controlled = []
         for ln in side_lanes:
             w = aux_width_at(ln, r, s0)
             if ln.type == "driving" and w > 0.5 and (not valid or ln.id in valid):
                 t_in = t if t_in is None else t_in
                 t_out = t + w
+                controlled.append(ln)
             t += w
         if t_in is None:
             continue
@@ -211,11 +245,13 @@ def _stop_lines(model: TwinModel, crossing_union: BaseGeometry, junction_union: 
             cand = LineString([a, b])
             if (cross is None or cand.distance(cross) >= STOP_LINE_CROSSING_CLEARANCE) and                     (junc is None or not cand.buffer(STOP_LINE_WIDTH / 2).intersects(junc)):
                 line = cand
+                line_s = s
                 break
         if line is None:
             continue
         done.add(key)
         layer = layer_of([r.id], [])
+        out.extend(_lane_symbols(r, kind, forward, line_s, controlled, cross, junc, layer))
         if style == "solid":
             out.append(Marking(kind="solid", color="white", width=STOP_LINE_WIDTH, geometry=line, layer=layer))
         else:
@@ -225,6 +261,49 @@ def _stop_lines(model: TwinModel, crossing_union: BaseGeometry, junction_union: 
                 if seg.length > 0.2:
                     out.append(Marking(kind="solid", color="white", width=STOP_LINE_WIDTH, geometry=seg, layer=layer))
                 d += GIVE_WAY_DASH + GIVE_WAY_GAP
+    return out
+
+
+def _lane_symbols(r: Road, kind: str, forward: bool, line_s: float, lanes: list, cross, junc,
+                  layer) -> list[Marking]:
+    """STOP text or give-way triangle in each controlled lane, ``SYMBOL_GAP`` behind the line at
+    ``line_s`` (against the traffic). Skipped where it would not fit on the road or would touch a zebra
+    crossing or a junction."""
+    strokes, length, width = _symbol_strokes(kind)
+    if not strokes:
+        return []
+    back = -1.0 if forward else 1.0                       # direction of s towards the driver
+    s_near = line_s + back * SYMBOL_GAP
+    s_mid = s_near + back * length / 2
+    s_far = s_near + back * length
+    if min(s_near, s_far) < 0.2 or max(s_near, s_far) > r.length - 0.2:
+        return []
+    ref = r.reference_line
+    p = ref.interpolate(s_near)
+    q = ref.interpolate(min(s_mid + 0.5, r.length))
+    o = ref.interpolate(max(s_mid - 0.5, 0.0))
+    dx, dy = q.x - o.x, q.y - o.y
+    n = math.hypot(dx, dy)
+    if n < 1e-6:
+        return []
+    ux, uy = (dx / n, dy / n) if forward else (-dx / n, -dy / n)   # along the traffic
+    lx, ly = -uy, ux                                                 # its left
+    nx, ny = -dy / n, dx / n                                         # left normal of the reference line
+    sgn = -1.0 if forward else 1.0
+    out: list[Marking] = []
+    t = 0.0
+    for ln in (r.lanes_right() if forward else r.lanes_left()):
+        w = aux_width_at(ln, r, s_mid)
+        centre = t + w / 2.0
+        t += w
+        if ln not in lanes or w < 2.4:
+            continue
+        cx, cy = p.x + nx * sgn * centre, p.y + ny * sgn * centre
+        lines = [LineString([(cx + ux * u + lx * v, cy + uy * u + ly * v) for u, v in st]) for st in strokes]
+        hull = MultiLineString(lines).buffer(width / 2 + 0.3)
+        if (cross is not None and hull.intersects(cross)) or (junc is not None and hull.intersects(junc)):
+            continue
+        out.extend(Marking(kind="solid", color="white", width=width, geometry=ln_, layer=layer) for ln_ in lines)
     return out
 
 

@@ -121,3 +121,46 @@ def test_turn_lanes_get_arrows_before_the_junction():
     for mk in strokes:
         c = mk.geometry.centroid
         assert c.y < -2.0, "arrows sit on the side street before the junction"
+
+
+def test_a_stop_gets_stop_text_behind_the_line():
+    """The STOP lane gets the painted word (block-letter strokes) between the driver and the stop line."""
+    from twinmodel.surfaces import STOP_STROKE
+    m = _t_junction("stop")
+    lines = _stop_markings(m)
+    if not lines:
+        return
+    line_y = max(mk.geometry.centroid.y for mk in lines)
+    text = [mk for mk in m.markings if mk.geometry is not None and abs(mk.width - STOP_STROKE) < 1e-6]
+    assert len(text) == 5, "S, T (2), O and P strokes"
+    for mk in text:
+        b = mk.geometry.bounds
+        assert b[3] < line_y - 1.0, "the text sits before the line, on the driver's side"
+        assert abs(mk.geometry.centroid.x) < 6.0
+
+
+def test_a_give_way_gets_a_triangle_pointing_at_the_driver():
+    from twinmodel.surfaces import YIELD_STROKE, YIELD_TRI_LEN
+    m = _t_junction("give_way")
+    tris = [mk for mk in m.markings if mk.geometry is not None and abs(mk.width - YIELD_STROKE) < 1e-6]
+    if not _stop_markings(m):
+        return
+    assert tris, "a give-way lane gets the painted triangle"
+    g = tris[0].geometry
+    xs, ys = zip(*g.coords)
+    assert max(ys) - min(ys) > YIELD_TRI_LEN - 0.1, "elongated along the traffic"
+    apex = min(g.coords, key=lambda p: p[1])
+    assert abs(apex[1] - min(ys)) < 1e-6 and max(ys) < -1.0, "apex towards the driver (south), before the junction"
+
+
+def test_symbol_strokes_frame():
+    from twinmodel.surfaces import _symbol_strokes, STOP_TEXT_LEN
+    strokes, length, _ = _symbol_strokes("stop")
+    us = [u for st in strokes for u, _ in st]
+    vs = [v for st in strokes for _, v in st]
+    assert length == STOP_TEXT_LEN and min(us) >= -STOP_TEXT_LEN - 1e-9 and max(us) <= 1e-9
+    assert max(vs) > 0 > min(vs), "centred across the lane"
+    # the S is the leftmost letter for the driver: its strokes have the largest v (left of the traffic)
+    s_v = [v for u, v in strokes[0]]
+    assert min(s_v) > max(v for _, v in strokes[-1]) - 1e-9
+    assert _symbol_strokes("traffic_light")[0] == []
