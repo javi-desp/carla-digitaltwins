@@ -19,6 +19,14 @@ Recipe:
     part types: tower (square, pyramid cap), dome (drum + dome + lantern), rotunda (cylinder +
     low dome), fountain (basin + water + column). "base": "body" (default) stands a part on the
     body's roof; "ground" on the ground. Fountains without a footprint use "lonlat": [lon, lat].
+
+Photo facades (SimDrive, 12/2026, the idea of Murcia Driver's cathedral): a rectified photo of a facade
+(``facade_photos`` list, independent of the recipes, so it also dresses a building made of OSM 3D parts):
+    {"id": "ayuntamiento", "osm_way": 265207919, "texture": "textures/ayuntamiento_fachada.jpg",
+     "from": [lon, lat], "to": [lon, lat], "height": 18.5, "credit": "author, licence, source"}
+    a vertical quad just outside the footprint from ``from`` to ``to`` (the photo's left and right edges,
+    projected onto the outline), from the ground to ``height`` m, carrying the whole texture. The texture
+    path is relative to the recipe file.
 """
 import argparse
 import json
@@ -27,7 +35,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from shapely.geometry import Polygon, shape
+from shapely.geometry import Point, Polygon, shape
 from shapely.geometry.polygon import orient
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,6 +235,44 @@ def build(recipe, model, frame, footprints):
     return mbs, replaces
 
 
+PHOTO_OFFSET = 0.08          # m outside the wall, so the photo never z-fights with the building
+PHOTO_TEXTURE_DIR = "/Game/Carla/Static/Building/Twins/Shared"
+
+
+def facade_photo(mb, spec, model, frame, footprints):
+    """The photo quad of a ``facade_photos`` entry; returns False when its building is not in this map."""
+    fp = footprints.get(int(spec["osm_way"]))
+    if fp is None:
+        return False
+    a = np.array(frame.to_local(*spec["from"]), dtype=float)
+    b = np.array(frame.to_local(*spec["to"]), dtype=float)
+    ring = fp.exterior
+    a = np.array(ring.interpolate(ring.project(Point(*a))).coords[0])[:2]
+    b = np.array(ring.interpolate(ring.project(Point(*b))).coords[0])[:2]
+    d = b - a
+    L = float(np.hypot(*d))
+    if L < 1.0:
+        raise ValueError("facade photo %s: from/to too close on the outline" % spec["id"])
+    n = np.array([d[1], -d[0]]) / L                        # right of from->to
+    mid = (a + b) / 2
+    u_a, u_b = 0.0, 1.0
+    if fp.contains(Point(*(mid + n * 0.5))):
+        # the building is on the right: walk the edge the other way so the outside is on the right (the
+        # quad's front face), keeping u = 0 at ``from``
+        a, b, u_a, u_b, n = b, a, 1.0, 0.0, -n
+    a2, b2 = a + n * PHOTO_OFFSET, b + n * PHOTO_OFFSET
+    zs = np.asarray(model.sample_z(np.array([a[0], b[0], mid[0]]), np.array([a[1], b[1], mid[1]])), dtype=float)
+    z_floor = float(zs.min())
+    z0 = z_floor - SINK
+    z1 = z_floor + float(spec["height"])
+    v0 = -SINK / float(spec["height"])                     # the sunk strip repeats the bottom row
+    normal = np.array([n[0], n[1], 0.0])
+    # counter-clockwise seen from outside (the side the normal points to)
+    _quad(mb, (a2[0], a2[1], z0), (b2[0], b2[1], z0), (b2[0], b2[1], z1), (a2[0], a2[1], z1), normal,
+          [[u_a, v0], [u_b, v0], [u_b, 1.0], [u_a, 1.0]])
+    return True
+
+
 def footprints_by_osm(model):
     out = {}
     for b in model.buildings:
@@ -306,7 +352,34 @@ def main(argv=None):
             assets.append({"file": f"meshes/{asset}.glb", "asset": asset, "kind": "landmark", "material": "landmark_" + mat,
                            "semantic": SEMANTIC.get(mat, "Building"), "landmark": rec["id"], "triangles": int(len(faces)),
                            "bbox_ue": bbox})
+    # photo facades: one material and texture each (the photo covers the whole quad)
+    recipe_dir = Path(a.recipes).parent if a.recipes else project / "authoring"
+    credits = []
+    for spec in recipes.get("facade_photos", []):
+        src = recipe_dir / spec["texture"]
+        if not src.exists():
+            print(f"facade photo {spec['id']}: texture {src} missing, skipped")
+            skipped.append("photo:" + spec["id"])
+            continue
+        b = MeshBuilder()
+        if not facade_photo(b, spec, model, frame, fps):
+            skipped.append("photo:" + spec["id"])
+            continue
+        key = f"photo_{spec['id']}"
+        tex_name = f"T_Facade_{name}_{spec['id']}"
+        (out / "meshes" / (tex_name + src.suffix)).write_bytes(src.read_bytes())
+        textures.append({"file": f"meshes/{tex_name}{src.suffix}", "dest": f"{PHOTO_TEXTURE_DIR}/{tex_name}"})
+        extra_materials[key] = {"parent": "Ground/MI_Dirt", "texture_path": f"{PHOTO_TEXTURE_DIR}/{tex_name}",
+                                "uv": True, "scale": [1.0, 1.0], "tint_intensity": 0.0}
+        pos, nrm, uv, faces = b.arrays()
+        asset = f"{name}_LM_photo_{spec['id']}"
+        bbox = write_glb(out / "meshes" / f"{asset}.glb", asset, pos, nrm, uv, faces, key, (0.8, 0.75, 0.65))
+        assets.append({"file": f"meshes/{asset}.glb", "asset": asset, "kind": "landmark", "material": key,
+                       "semantic": "Building", "landmark": "photo:" + spec["id"], "triangles": int(len(faces)),
+                       "bbox_ue": bbox})
+        credits.append({"id": spec["id"], "credit": spec.get("credit", "")})
     manifest = {"schema": "twinmodel-landmarks/1", "name": name, "assets": assets, "materials": extra_materials, "textures": textures,
+                "photo_credits": credits,
                 "replace_buildings": sorted(set(replaced)), "skipped": skipped}
     (out / "landmarks.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     print(f"{len(recipes['landmarks']) - len(skipped)} landmarks, {len(assets)} meshes, "
