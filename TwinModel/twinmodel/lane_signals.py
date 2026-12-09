@@ -14,8 +14,14 @@ def split_lane_signals(model):
     expanded = {}
     stages = []
     # Validate and prepare everything before changing the model.
+    # SimDrive (12/2026): every lane keeps its own signal (its own runtime light and head binding), but
+    # the lanes of one stage share that stage's controller. One controller per lane made the runtime
+    # round-robin every lane on its own: a 4-arm crossing with 6 lane signals cycled in 97 s with 6 s of
+    # green each, and traffic queued until the TM destroyed it. The stages come from _stage_plan, so
+    # sharing them is conflict-free (opposing approaches, then the pedestrian stage).
     for ctl in model.controllers:
         members = [s for s in vehicle if s.controller_id == ctl.id]
+        shared = None
         for s in members:
             lanes = sorted({i for a,b in s.validities for i in range(min(a,b),max(a,b)+1) if i})
             if not lanes:raise ValueError('Missing lane validity: '+s.id)
@@ -27,15 +33,18 @@ def split_lane_signals(model):
                 existing.add(child.id)
                 child.validities=[(lane,lane)]
                 child.tags.update(rig_anchor=s.id,controlled_lane=lane)
-                child.controller_id='lane_'+child.id
+                if shared is None:
+                    shared=Controller(id='lane_'+child.id,junction_id=ctl.junction_id,
+                                      sequence=len(stages),signal_ids=[])
+                    stages.append(shared)
+                child.controller_id=shared.id
+                shared.signal_ids.append(child.id)
                 children.append(child)
-                stages.append(Controller(id=child.controller_id,junction_id=ctl.junction_id,
-                                         sequence=len(stages),signal_ids=[child.id]))
             expanded[s.id]=children
     if len(expanded)!=len(vehicle):raise ValueError('Vehicle signal without a controller')
     other=[s for s in model.signals if s.kind not in ('traffic_light','traffic_light_arrow')]
     # Retain the junction reference until connect_pedestrian_signals assigns walk stages.
-    first_stage={s.controller_id:expanded[s.id][0].controller_id for s in reversed(vehicle)}
+    first_stage={s.controller_id:expanded[s.id][0].controller_id for s in vehicle}
     used_ids={c.id for c in stages}
     if len(used_ids)!=len(stages) or used_ids & (set(by_ctl)-set(first_stage)):
         raise ValueError('Lane controller ID collision')

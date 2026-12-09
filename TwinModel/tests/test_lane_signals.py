@@ -4,19 +4,22 @@ from twinmodel.signal_coverage import complete_wide_crossings
 from twinmodel.lane_signals import split_lane_signals
 
 
-def test_lane_identities_validities_and_independent_stages():
+def test_lane_identities_validities_and_shared_stages():
     m=model();complete_wide_crossings(m,True)
     original=copy.deepcopy(m)
+    stages_before=len({s.controller_id for s in original.signals})
     assert split_lane_signals(m)==2
-    assert len(m.signals)==len(m.controllers)==4
-    assert len({s.controller_id for s in m.signals})==4
+    assert len(m.signals)==4
+    # SimDrive: each lane keeps its own signal, but the lanes of one stage share its controller
+    assert len(m.controllers)==len({s.controller_id for s in m.signals})==stages_before
     for anchor in original.signals:
         group=[s for s in m.signals if s.tags['rig_anchor']==anchor.id]
         assert len(group)==2
         assert {tuple(s.validities[0]) for s in group}=={(-2,-2),(-1,-1)}
         assert all(s.position.equals(anchor.position) for s in group)
+        assert len({s.controller_id for s in group})==1
     assert split_lane_signals(m)==0
-    assert len(m.controllers)==4
+    assert len(m.controllers)==stages_before
 
 
 def test_default_eixample_build_exports_lane_scoped_shared_rigs():
@@ -35,7 +38,10 @@ def test_default_eixample_build_exports_lane_scoped_shared_rigs():
         xml=export_xodr(m)
     vehicles=[s for s in m.signals if s.kind=='traffic_light']
     assert len(vehicles)==84
-    assert len({s.controller_id for s in vehicles})==84
+    # one controller per stage, not per lane: far fewer than 84, and a rig's lanes never split stages
+    assert len({s.controller_id for s in vehicles})<len({s.tags['rig_anchor'] for s in vehicles})
+    for anchor in {s.tags['rig_anchor'] for s in vehicles}:
+        assert len({s.controller_id for s in vehicles if s.tags['rig_anchor']==anchor})==1
     assert len({s.tags['rig_anchor'] for s in vehicles})==33
     assert all(len(s.validities)==1 and s.validities[0][0]==s.validities[0][1] for s in vehicles)
     # Refresh must retain the physical grouping even when grafting onto an older
