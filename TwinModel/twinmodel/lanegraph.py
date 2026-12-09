@@ -3740,6 +3740,38 @@ def _make_signal(sid: str, kind: str, road: Road, s: float, t: float, forward: b
                   heading=float(h), orientation="+" if forward else "-", **kw)
 
 
+NO_ENTRY_CLASSES = {"primary", "secondary", "tertiary", "unclassified", "residential", "living_street"}
+
+
+def _no_entry_signals(plain_roads: list[Road], road_end_cluster: dict, next_id, stats: dict) -> list[Signal]:
+    """A "no entry" sign (Spanish R-101, Vienna C1, OpenDRIVE 267) at the exit of every one-way street.
+
+    (SimDrive, 12/2026.) Where a one-way street flows into a junction, drivers at that junction must see
+    that they cannot turn into it: the sign stands at the street's exit end, on the right of a car that
+    would drive in against the flow, facing it. Only city streets (``NO_ENTRY_CLASSES``) that end at a
+    junction, are at least 10 m long and are not part of a roundabout ring."""
+    out: list[Signal] = []
+    for r in plain_roads:
+        if r.highway not in NO_ENTRY_CLASSES or r.length < 10.0:
+            continue
+        if r.tags.get("junction") in ("roundabout", "circular"):
+            continue
+        drv = [l for l in r.lanes if l.type == "driving"]
+        dirs = {l.direction for l in drv}
+        if len(dirs) != 1 or not drv:
+            continue                       # two-way (or no driving lanes)
+        flow_forward = dirs == {"forward"}
+        exit_end = "end" if flow_forward else "start"
+        if road_end_cluster.get(r.id, {}).get(exit_end) is None:
+            continue                       # ends in a dead end or at the map edge
+        wrong_forward = not flow_forward   # the direction a car entering by mistake would drive
+        s = r.length if flow_forward else 0.0
+        out.append(_make_signal(next_id(), "no_entry", r, s, _signal_side(r, wrong_forward), wrong_forward,
+                                tags={"source": "oneway_exit"}))
+    stats["no_entry_signs"] = len(out)
+    return out
+
+
 def _unsignalised_control(model: TwinModel, clusters: list[_Cluster], road_end_cluster: dict,
                           plain_roads: list[Road], signalised: set[str],
                           osm_regulated: set[tuple[str, bool]], all_way_clusters: set[str],
@@ -4088,6 +4120,8 @@ def _build_signals(model: TwinModel, osm: OsmData, node_xy: dict, clusters: list
     signals.extend(_unsignalised_control(model, clusters, road_end_cluster, plain_roads,
                                          set(signalised), osm_regulated, all_way_clusters,
                                          next_id, stats))
+    # ---- no entry at the exit of one-way streets (SimDrive)
+    signals.extend(_no_entry_signals(plain_roads, road_end_cluster, next_id, stats))
 
     # speed limits at road start (forward) / end (backward)
     for r in plain_roads:

@@ -100,7 +100,7 @@ def execute(pipe, stage, work, run_dir):
         from xodr_signals import main as export_signals
         cfg_path = p.path('authoring/traffic.json')
         cfg = read(cfg_path) if cfg_path.exists() else {}
-        for kind, types in [('lights', ('1000001', '1000002')), ('signs', ('205', '206', '274'))]:
+        for kind, types in [('lights', ('1000001', '1000002')), ('signs', ('205', '206', '274', '267'))]:
             signals = work/(kind+'.json')
             export_signals(str(xodr), str(signals), kinds=types, twin_path=str(model_path))
             # Empty inputs still remove prior owned traffic actors after changes.

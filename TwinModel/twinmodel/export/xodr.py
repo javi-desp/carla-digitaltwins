@@ -62,6 +62,8 @@ SIGNAL_TYPES: dict[str, tuple[str, str, str]] = {
     # the major road of an unsignalised junction (StVO 306 / Vienna Convention B3). MUTCD has
     # no equivalent plate, which is why the US profiles sign an all-way stop instead.
     "priority_road": ("306", "-1", "no"),
+    # no entry (Vienna C1 / Spanish R-101 / StVO 267) at the exit of a one-way street (SimDrive)
+    "no_entry": ("267", "-1", "no"),
     "speed_limit": ("274", "", "no"),  # subtype filled with the km/h value
 }
 CROSSWALK_KIND = "crosswalk"
@@ -561,6 +563,7 @@ def _signal_attrs(sig: Signal) -> dict[str, str]:
                                     "stop": "Sign_Stop",
                                     "yield": "Sign_Yield",
                                     "priority_road": "Sign_PriorityRoad",
+                                    "no_entry": "Sign_NoEntry",
                                     "speed_limit": f"Speed_{subtype}"}[sig.kind]
     # Stamp the build profile's primary ISO country instead of the stock "OpenDRIVE"
     # sentinel: the type/subtype vocabulary stays SignalType.h (StVO codes) either way, but
