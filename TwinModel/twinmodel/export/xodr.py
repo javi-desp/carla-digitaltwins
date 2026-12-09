@@ -64,6 +64,8 @@ SIGNAL_TYPES: dict[str, tuple[str, str, str]] = {
     "priority_road": ("306", "-1", "no"),
     # no entry (Vienna C1 / Spanish R-101 / StVO 267) at the exit of a one-way street (SimDrive)
     "no_entry": ("267", "-1", "no"),
+    # roundabout ahead / mandatory roundabout (Vienna D3 / Spanish R-402) at each entry (SimDrive)
+    "roundabout": ("215", "-1", "no"),
     "speed_limit": ("274", "", "no"),  # subtype filled with the km/h value
 }
 CROSSWALK_KIND = "crosswalk"
@@ -564,6 +566,7 @@ def _signal_attrs(sig: Signal) -> dict[str, str]:
                                     "yield": "Sign_Yield",
                                     "priority_road": "Sign_PriorityRoad",
                                     "no_entry": "Sign_NoEntry",
+                                    "roundabout": "Sign_Roundabout",
                                     "speed_limit": f"Speed_{subtype}"}[sig.kind]
     # Stamp the build profile's primary ISO country instead of the stock "OpenDRIVE"
     # sentinel: the type/subtype vocabulary stays SignalType.h (StVO codes) either way, but

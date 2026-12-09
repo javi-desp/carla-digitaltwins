@@ -3849,6 +3849,14 @@ def _unsignalised_control(model: TwinModel, clusters: list[_Cluster], road_end_c
                                     tags={"junction_id": c.id, "control": rule,
                                           "source": "unsignalised_control"}))
             per_kind[kind] += 1
+            if rule == "roundabout" and r.length > 6.0:
+                # R-402 / VC D3 "roundabout" (OpenDRIVE 215) a little before the give-way, so the two
+                # plates do not stand on the same spot
+                s2 = r.length - 2.5 if forward else 2.5
+                out.append(_make_signal(next_id(), "roundabout", r, s2, _signal_side(r, forward), forward,
+                                        validities=_lane_runs(l.id for l in lanes),
+                                        tags={"junction_id": c.id, "source": "roundabout_entry"}))
+                per_kind["roundabout"] += 1
     stats["unsignalised_junctions"] = n_junctions
     stats["unsignalised_control_rules"] = dict(per_rule)
     stats["unsignalised_control_signals"] = dict(per_kind)

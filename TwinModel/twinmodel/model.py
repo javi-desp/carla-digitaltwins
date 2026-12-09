@@ -40,8 +40,9 @@ SurfaceSource = Literal["osm_tags", "area_highway", "imagery"]
 #                        exactly right -- the *minor* approaches carry the 205/206 that stops.
 # "no_entry"             VC C1 / Spanish R-101 (type 267) at the exit of a one-way street (SimDrive).
 #                        Inert in CARLA like 306: a sign the driver must read, no Traffic Manager rule.
+# "roundabout"           VC D3 / Spanish R-402 (type 215) at each roundabout entry (SimDrive). Inert too.
 SignalKind = Literal["traffic_light", "traffic_light_arrow", "traffic_light_ped",
-                     "stop", "yield", "priority_road", "speed_limit", "crosswalk", "no_entry"]
+                     "stop", "yield", "priority_road", "speed_limit", "crosswalk", "no_entry", "roundabout"]
 # every kind that is a signal head of a junction's stage plan
 TRAFFIC_LIGHT_KINDS = ("traffic_light", "traffic_light_arrow", "traffic_light_ped")
 MarkingKind = Literal["solid", "broken"]

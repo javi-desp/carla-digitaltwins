@@ -51,3 +51,15 @@ def test_entries_yield_and_the_ring_has_no_sign():
         assert str(getattr(s.kind, "value", s.kind)) == "yield", (s.kind, r.highway)
     assert len(regulatory) == 4
     assert m.metadata["lanegraph"]["unsignalised_control_rules"].get("roundabout") == 4
+
+
+def test_each_entry_gets_a_roundabout_sign_before_the_yield():
+    m = _roundabout()
+    kinds = [str(getattr(s.kind, "value", s.kind)) for s in m.signals]
+    assert kinds.count("roundabout") == 4
+    roads = {r.id: r for r in m.roads}
+    for s in m.signals:
+        if str(getattr(s.kind, "value", s.kind)) == "roundabout":
+            r = roads[s.road_id]
+            assert r.tags.get("junction") not in ("roundabout", "circular")
+            assert 2.0 <= (r.length - s.s if s.orientation == "+" else s.s) <= 3.0
