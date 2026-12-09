@@ -1305,6 +1305,39 @@ def _cluster_service_nodes(uf: "_UnionFind", chains: list["_Chain"], intersectio
 LANE_KEYS = ("lanes", "lanes:forward", "lanes:backward")
 
 
+def promote_footway_crossings(osm: OsmData, drivable_classes) -> int:
+    """Tag ``highway=crossing`` on the node where a ``footway=crossing`` way meets a drivable way.
+
+    OSM maps many crossings only as the footpath across the road (``highway=footway`` +
+    ``footway=crossing``, with ``crossing=*`` on the way) and leaves the shared node with the
+    carriageway untagged; the crossing builder reads nodes only, so those zebras were never
+    painted (203 of 1301 such ways in Alicante, 143 of them ``crossing=uncontrolled``). The
+    shared node gets ``highway=crossing`` and the way's ``crossing*`` tags. Nodes that already
+    carry a ``highway`` value (a crossing, traffic signals, a stop) are left alone. Returns how
+    many nodes were tagged."""
+    drivable = set(drivable_classes)
+    road_nodes: set[int] = set()
+    for w in osm.ways:
+        if w.tags.get("highway") in drivable:
+            road_nodes.update(w.nodes)
+    n = 0
+    for w in osm.ways:
+        t = w.tags
+        if t.get("footway") != "crossing" and t.get("path") != "crossing" and t.get("cycleway") != "crossing":
+            continue
+        for nid in w.nodes:
+            node = osm.nodes.get(nid)
+            if nid not in road_nodes or node is None or node.tags.get("highway"):
+                continue
+            node.tags["highway"] = "crossing"
+            for k, v in t.items():
+                if k.startswith("crossing") and k not in node.tags:
+                    node.tags[k] = v
+            node.tags["crossing:inferred"] = "footway"
+            n += 1
+    return n
+
+
 def infer_missing_lanes(osm: OsmData, drivable_classes) -> int:
     """Fill the lane count of drivable ways that OSM leaves untagged from their neighbours.
 
@@ -1416,6 +1449,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     meta: dict[str, Any] = {"source": "osm", "profile": P.name, "lanegraph": {}}
     stats = meta["lanegraph"]
     stats["lanes_inferred_from_neighbours"] = infer_missing_lanes(osm, P.lane.drivable_classes)
+    stats["crossings_from_footways"] = promote_footway_crossings(osm, P.lane.drivable_classes)
 
     # 0. buildings first: they delimit the street space (widths, chamfer trims, plazas)
     model.buildings = _buildings(osm, frame)
@@ -3906,6 +3940,7 @@ def _build_signals(model: TwinModel, osm: OsmData, node_xy: dict, clusters: list
                 if nid is not None:
                     node_roads[nid].append(rid)
     n_unplaced = 0
+    n_footway_unplaced = 0
     n_clamped = 0
     n_in_junction = 0
     n_ped_heads = 0
@@ -3935,7 +3970,12 @@ def _build_signals(model: TwinModel, osm: OsmData, node_xy: dict, clusters: list
         # inside a junction plaza (arms cut at the chamfer line) a crossing can be well past
         # its road's end; it stays attached to that road, flagged for the surface builder
         if road is None or road.reference_line.distance(pt) > (P.junction.plaza_radius_m if in_junction else 15.0):
-            n_unplaced += 1
+            # a crossing inferred from a footway (promote_footway_crossings) on a way the lane graph
+            # dropped (a short service road, a parking aisle) is expected: counted apart
+            if n.tags.get("crossing:inferred") == "footway":
+                n_footway_unplaced += 1
+            else:
+                n_unplaced += 1
             continue
         line2d = LineString([(x, y) for x, y, *_ in road.reference_line.coords])
         s = float(line2d.project(pt))
@@ -4038,6 +4078,7 @@ def _build_signals(model: TwinModel, osm: OsmData, node_xy: dict, clusters: list
                 if cl is not None and pt.distance(cl.hull) <= P.junction.signal_search_m:
                     all_way_clusters.add(cl.id)
     stats["signal_nodes_unplaced"] = n_unplaced
+    stats["footway_crossings_unplaced"] = n_footway_unplaced
     stats["crossings_clamped"] = n_clamped
     stats["crossings_in_junction"] = n_in_junction
     stats["pedestrian_heads"] = n_ped_heads
